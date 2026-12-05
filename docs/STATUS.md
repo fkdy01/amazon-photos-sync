@@ -80,3 +80,43 @@ Les deux projets restent indépendants.
 7. Reconciliation des patrimoines.
 8. Synchronisation bidirectionnelle.
 9. Automatisation systemd.
+
+## Cloture du POC - 05/12/2026
+
+### Telechargement
+- 9 formats valides.
+- Echantillon reproductible de 100 fichiers.
+- 99/100 au premier passage.
+- 100/100 apres reprise.
+- Aucune erreur d'integrite.
+
+### Upload
+- Endpoint europeen valide.
+- HTTP 201 Created.
+- JPEG de test de 13153 octets.
+- Indexation asynchrone Amazon.
+- Taille et MD5 conformes.
+
+### Roundtrip
+- Upload puis download.
+- Egalite binaire stricte validee.
+
+### Idempotence
+- Detection du fichier deja present.
+- Aucun second POST necessaire.
+- Validation limitee au fichier temoin.
+
+### Conclusion
+Faisabilite technique bidirectionnelle demontree.
+
+### Risques residuels
+- API Amazon non officielle.
+- Expiration des sessions et erreurs HTTP 401.
+- Erreurs HTTP 404 transitoires.
+- Coherence de la pagination sur inventaire actif.
+- Upload massif non encore qualifie.
+- Inventaire incremental non implemente.
+- Absence de garantie de service de l'API.
+
+### Prochaine version
+V0.1 : industrialisation du connecteur Amazon.
