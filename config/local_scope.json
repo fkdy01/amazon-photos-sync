@@ -1,0 +1,25 @@
+{
+    "diskoptim_db": "/home/m3117/diskoptim/analysis/database/files.db",
+    "root": "/run/media/m3117/Seagate3to",
+    "include_directories": [
+        "Photos totales"
+    ],
+    "photo_extensions": [
+        ".jpg", ".jpeg", ".jpe",
+        ".png", ".gif",
+        ".heic", ".heif",
+        ".tif", ".tiff",
+        ".bmp", ".webp", ".avif",
+        ".cr2", ".cr3", ".crw",
+        ".nef", ".arw", ".dng",
+        ".raf", ".orf", ".rw2",
+        ".pef", ".srw"
+    ],
+    "video_extensions": [
+        ".mp4", ".mov", ".avi",
+        ".m4v", ".3gp", ".3gpp",
+        ".mts", ".m2ts", ".mpg",
+        ".mpeg", ".mkv", ".wmv",
+        ".webm", ".mod", ".tod"
+    ]
+}

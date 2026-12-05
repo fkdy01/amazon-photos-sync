@@ -1,0 +1,54 @@
+import argparse
+import json
+
+from pathlib import Path
+
+from amazon_sync.diskoptim_adapter import DiskoptimAdapter
+from amazon_sync.local_inventory import LocalInventoryManager
+from amazon_sync.download_manager import execution_lock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+parser = argparse.ArgumentParser()
+
+parser.add_argument(
+    "--limit",
+    type=int,
+    default=1000,
+)
+
+parser.add_argument(
+    "--full",
+    action="store_true",
+)
+
+args = parser.parse_args()
+
+if args.limit < 1:
+    parser.error("Invalid limit")
+
+adapter = DiskoptimAdapter(
+    ROOT / "config/local_scope.json"
+)
+
+with execution_lock(ROOT / "data/local.lock"):
+
+    with LocalInventoryManager(
+        adapter,
+        ROOT / "data/local.db",
+    ) as manager:
+
+        result = manager.run(
+            limit=None if args.full else args.limit
+        )
+
+        print("\n--- BILAN LOCAL ---")
+
+        print(json.dumps(
+            result,
+            indent=2
+        ))
+
+        if result["errors"]:
+            raise SystemExit(2)

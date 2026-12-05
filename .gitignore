@@ -6,3 +6,34 @@ data/
 logs/
 *.db
 *.parquet
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+*.pyc
+
+# Donnees personnelles et inventaires
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Authentification
+cookies*.json
+browser-profile/
+.env
+.env.*
+*.pem
+*.key
+
+# Fichiers temporaires
+*.bak
+*.tmp
+*.part
+*.pid
