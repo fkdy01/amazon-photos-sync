@@ -170,7 +170,7 @@ class LocalInventoryManager:
 
         return reused, before.st_size
 
-    def run(self, limit=None):
+    def run(self, limit=None, cleanup=False):
 
         stats = {
             "processed": 0,
@@ -178,7 +178,12 @@ class LocalInventoryManager:
             "cached": 0,
             "errors": 0,
             "bytes_read": 0,
+            "obsolete_removed": 0,
+            "obsolete_errors_removed": 0,
+            "cleanup_performed": False,
         }
+
+        seen = set()
 
         started = time.monotonic()
 
@@ -186,6 +191,8 @@ class LocalInventoryManager:
 
             if limit is not None and stats["processed"] >= limit:
                 break
+
+            seen.add(asset["path"])
 
             try:
 
@@ -233,6 +240,52 @@ class LocalInventoryManager:
                     f"Debit={stats['bytes_read']/1e6/max(elapsed, 0.001):.2f} MB/s",
                     flush=True
                 )
+
+        # Nettoyage des metadonnees uniquement.
+        # Jamais de suppression de fichiers physiques.
+
+        if (
+            cleanup
+            and limit is None
+            and seen
+            and not stats["errors"]
+        ):
+
+            obsolete = [
+                (path,)
+                for (path,) in self.db.execute(
+                    "SELECT path FROM assets"
+                )
+                if path not in seen
+            ]
+
+            obsolete_errors = [
+                (path,)
+                for (path,) in self.db.execute(
+                    "SELECT path FROM errors"
+                )
+                if path not in seen
+            ]
+
+            if obsolete or obsolete_errors:
+
+                with self.db:
+
+                    self.db.executemany(
+                        "DELETE FROM assets WHERE path=?",
+                        obsolete
+                    )
+
+                    self.db.executemany(
+                        "DELETE FROM errors WHERE path=?",
+                        obsolete_errors
+                    )
+
+            stats["obsolete_removed"] = len(obsolete)
+            stats["obsolete_errors_removed"] = len(
+                obsolete_errors
+            )
+            stats["cleanup_performed"] = True
 
         elapsed = time.monotonic() - started
 

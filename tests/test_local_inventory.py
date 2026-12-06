@@ -531,3 +531,190 @@ def test_119_multiple_unchanged_files(env):
     assert result["cached"] == 11
     assert result["hashed"] == 0
     assert manager.db.total_changes == before
+
+
+def add_obsolete_asset(env):
+
+    asset = make_asset(
+        env["root"],
+        "obsolete.jpg",
+        b"obsolete photo",
+    )
+
+    env["adapter"].assets.append(asset)
+    env["manager"].run()
+    env["adapter"].assets.remove(asset)
+
+    return asset
+
+
+def asset_count(env):
+
+    return env["manager"].db.execute(
+        "SELECT COUNT(*) FROM assets"
+    ).fetchone()[0]
+
+
+def test_120_remove_obsolete_asset(env):
+
+    add_obsolete_asset(env)
+
+    assert asset_count(env) == 2
+
+    result = env["manager"].run(cleanup=True)
+
+    assert result["obsolete_removed"] == 1
+    assert result["cleanup_performed"]
+    assert asset_count(env) == 1
+
+
+def test_121_preserve_physical_file(env):
+
+    asset = add_obsolete_asset(env)
+
+    path = Path(asset["path"])
+    original = path.read_bytes()
+
+    env["manager"].run(cleanup=True)
+
+    assert path.exists()
+    assert path.read_bytes() == original
+
+
+def test_122_partial_scan_no_cleanup(env):
+
+    add_obsolete_asset(env)
+
+    result = env["manager"].run(
+        limit=1,
+        cleanup=True
+    )
+
+    assert not result["cleanup_performed"]
+    assert result["obsolete_removed"] == 0
+    assert asset_count(env) == 2
+
+
+def test_123_empty_scan_no_cleanup(env):
+
+    env["manager"].run()
+
+    env["adapter"].assets.clear()
+
+    result = env["manager"].run(cleanup=True)
+
+    assert not result["cleanup_performed"]
+    assert result["obsolete_removed"] == 0
+    assert asset_count(env) == 1
+
+
+def test_124_error_no_cleanup(env):
+
+    obsolete = add_obsolete_asset(env)
+
+    env["path"].unlink()
+
+    result = env["manager"].run(cleanup=True)
+
+    assert result["errors"] == 1
+    assert not result["cleanup_performed"]
+    assert result["obsolete_removed"] == 0
+
+    row = env["manager"].db.execute(
+        "SELECT path FROM assets WHERE path=?",
+        (obsolete["path"],)
+    ).fetchone()
+
+    assert row is not None
+
+
+def test_125_interruption_no_cleanup(env):
+
+    add_obsolete_asset(env)
+
+    class InterruptedAdapter:
+
+        def iter_assets(self):
+
+            yield env["asset"]
+
+            raise KeyboardInterrupt()
+
+    env["manager"].adapter = InterruptedAdapter()
+
+    with pytest.raises(KeyboardInterrupt):
+
+        env["manager"].run(cleanup=True)
+
+    assert asset_count(env) == 2
+
+
+def test_126_cleanup_obsolete_errors(env):
+
+    env["manager"].run()
+
+    manager = env["manager"]
+
+    with manager.db:
+
+        manager.db.execute(
+            "INSERT INTO errors VALUES (?, ?, ?)",
+            (
+                str(env["root"] / "old.jpg"),
+                "Old missing file",
+                manager.now(),
+            )
+        )
+
+    result = manager.run(cleanup=True)
+
+    assert result["obsolete_errors_removed"] == 1
+
+    assert manager.db.execute(
+        "SELECT COUNT(*) FROM errors"
+    ).fetchone()[0] == 0
+
+
+def test_127_renamed_file(env):
+
+    env["manager"].run()
+
+    old_path = env["path"]
+    new_path = old_path.with_name("renamed.jpg")
+
+    old_path.rename(new_path)
+
+    env["asset"].update({
+        "path": str(new_path),
+        "relative_path": "Photos totales/renamed.jpg",
+        "filename": "renamed.jpg",
+    })
+
+    result = env["manager"].run(cleanup=True)
+
+    assert result["hashed"] == 1
+    assert result["obsolete_removed"] == 1
+    assert asset_count(env) == 1
+
+    row = env["manager"].db.execute(
+        "SELECT path, md5 FROM assets"
+    ).fetchone()
+
+    assert row["path"] == str(new_path)
+
+    assert row["md5"] == hashlib.md5(
+        b"photo"
+    ).hexdigest()
+
+    assert new_path.exists()
+
+
+def test_128_cleanup_disabled_by_default(env):
+
+    add_obsolete_asset(env)
+
+    result = env["manager"].run()
+
+    assert not result["cleanup_performed"]
+    assert result["obsolete_removed"] == 0
+    assert asset_count(env) == 2

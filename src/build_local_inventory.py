@@ -23,7 +23,16 @@ parser.add_argument(
     action="store_true",
 )
 
+parser.add_argument(
+    "--cleanup",
+    action="store_true",
+    help="Remove obsolete SQLite entries",
+)
+
 args = parser.parse_args()
+
+if args.cleanup and not args.full:
+    parser.error("--cleanup requires --full")
 
 if args.limit < 1:
     parser.error("Invalid limit")
@@ -40,7 +49,8 @@ with execution_lock(ROOT / "data/local.lock"):
     ) as manager:
 
         result = manager.run(
-            limit=None if args.full else args.limit
+            limit=None if args.full else args.limit,
+            cleanup=args.cleanup,
         )
 
         print("\n--- BILAN LOCAL ---")
