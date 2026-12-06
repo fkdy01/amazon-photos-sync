@@ -246,3 +246,94 @@ def test_80_transaction_rollback(env):
         }
 
     assert ids == {"A", "B", "C"}
+
+
+def test_155_full_publication_history(env):
+
+    ref, staging, backups, publisher = env
+
+    result = publisher.publish(execute=True)
+
+    assert result["published"]
+
+    with sqlite3.connect(ref) as db:
+
+        row = db.execute("""
+            SELECT kind, previous_count, new_count,
+                   observed_count, qualified_for_absence
+            FROM publication_history
+        """).fetchone()
+
+    assert row == ("FULL", 3, 4, 4, 0)
+
+
+def test_156_full_dry_run_no_history(env):
+
+    ref, staging, backups, publisher = env
+
+    publisher.publish()
+
+    with sqlite3.connect(ref) as db:
+
+        assert not db.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE name='publication_history'
+        """).fetchone()
+
+
+def test_157_incomplete_staging_no_history(env):
+
+    ref, staging, backups, publisher = env
+
+    modify(staging, """
+        UPDATE scan SET completed=0
+    """)
+
+    result = publisher.publish(execute=True)
+
+    assert not result["published"]
+
+    with sqlite3.connect(ref) as db:
+
+        assert not db.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE name='publication_history'
+        """).fetchone()
+
+
+def test_158_full_history_rollback(
+    env, monkeypatch
+):
+
+    ref, staging, backups, publisher = env
+
+    import amazon_sync.inventory_publisher as module
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError(
+            "Simulated history failure"
+        )
+
+    monkeypatch.setattr(
+        module, "record_publication", fail
+    )
+
+    with pytest.raises(sqlite3.OperationalError):
+        publisher.publish(execute=True)
+
+    assert count(ref) == 3
+
+    with sqlite3.connect(ref) as db:
+
+        ids = {
+            row[0] for row in db.execute(
+                "SELECT amazon_id FROM assets"
+            )
+        }
+
+        assert ids == {"A", "B", "C"}
+
+        assert not db.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE name='inventory_history'
+        """).fetchone()

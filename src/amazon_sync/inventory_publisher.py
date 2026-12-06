@@ -9,6 +9,7 @@ from uuid import uuid4
 from .inventory_comparator import InventoryComparator
 from .exceptions import ProtocolError
 from .inventory_manager import now
+from .inventory_history import record_publication
 
 
 COLUMNS = """
@@ -323,9 +324,22 @@ class InventoryPublisher:
                     json.dumps(history_report),
                 ))
 
+                publication_id = record_publication(
+                    db,
+                    kind="FULL",
+                    started_at=state["started_at"],
+                    finished_at=state["updated_at"],
+                    previous_count=report["reference_count"],
+                    new_count=final_count,
+                    observed_count=state["expected_count"],
+                    report=history_report,
+                )
+
                 db.commit()
 
                 report["published"] = True
+                report["publication_id"] = publication_id
+                report["qualified_for_absence"] = False
 
                 return report
 

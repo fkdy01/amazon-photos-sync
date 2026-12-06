@@ -1,3 +1,4 @@
+import json
 import hashlib
 import os
 import sqlite3
@@ -49,6 +50,27 @@ class LocalInventoryManager:
 
             CREATE INDEX IF NOT EXISTS idx_local_md5
             ON assets(md5, size);
+
+
+            CREATE TABLE IF NOT EXISTS scan_history (
+                scan_id INTEGER PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL CHECK(status IN (
+                    'RUNNING',
+                    'COMPLETE',
+                    'PARTIAL',
+                    'EMPTY',
+                    'FAILED',
+                    'INTERRUPTED'
+                )),
+                scan_limit INTEGER,
+                cleanup_requested INTEGER NOT NULL,
+                qualified_for_absence INTEGER NOT NULL
+                    DEFAULT 0,
+                stats_json TEXT,
+                error_message TEXT
+            );
 
             CREATE TABLE IF NOT EXISTS errors (
                 path TEXT PRIMARY KEY,
@@ -170,9 +192,125 @@ class LocalInventoryManager:
 
         return reused, before.st_size
 
-    def run(self, limit=None, cleanup=False):
+    def start_scan(self, limit, cleanup):
 
-        stats = {
+        with self.db:
+
+            cursor = self.db.execute("""
+                INSERT INTO scan_history (
+                    started_at,
+                    status,
+                    scan_limit,
+                    cleanup_requested
+                )
+                VALUES (?, 'RUNNING', ?, ?)
+            """, (
+                self.now(),
+                limit,
+                int(cleanup),
+            ))
+
+        return cursor.lastrowid
+
+    def finish_scan(
+        self, scan_id, status, stats, error=None
+    ):
+
+        with self.db:
+
+            self.db.execute("""
+                UPDATE scan_history
+                SET finished_at=?,
+                    status=?,
+                    stats_json=?,
+                    error_message=?
+                WHERE scan_id=?
+                  AND status='RUNNING'
+            """, (
+                self.now(),
+                status,
+                json.dumps(stats),
+                error,
+                scan_id,
+            ))
+
+    def latest_scan(self):
+
+        row = self.db.execute("""
+            SELECT *
+            FROM scan_history
+            ORDER BY scan_id DESC
+            LIMIT 1
+        """).fetchone()
+
+        return dict(row) if row else None
+
+    def run(
+        self,
+        limit=None,
+        cleanup=False,
+        adapter_factory=None,
+    ):
+
+        scan_id = self.start_scan(limit, cleanup)
+        stats = {"scan_id": scan_id}
+
+        try:
+
+            if adapter_factory is not None:
+                self.adapter = adapter_factory()
+
+            result = self._run(
+                limit, cleanup, stats
+            )
+
+            if result["errors"]:
+                status = "FAILED"
+            elif not result["processed"]:
+                status = "EMPTY"
+            elif limit is not None:
+                status = "PARTIAL"
+            else:
+                status = "COMPLETE"
+
+            result["scan_status"] = status
+            result["qualified_for_absence"] = False
+
+            self.finish_scan(
+                scan_id, status, result
+            )
+
+            return result
+
+        except BaseException as exc:
+
+            self.db.rollback()
+
+            status = (
+                "INTERRUPTED"
+                if isinstance(
+                    exc, (KeyboardInterrupt, SystemExit)
+                )
+                else "FAILED"
+            )
+
+            try:
+                self.finish_scan(
+                    scan_id,
+                    status,
+                    stats,
+                    f"{type(exc).__name__}: {exc}",
+                )
+            except Exception as journal_error:
+                exc.add_note(
+                    f"Scan journal failure: {journal_error}"
+                )
+
+            raise
+
+    def _run(self, limit, cleanup, stats):
+
+        stats.update({
             "processed": 0,
             "hashed": 0,
             "cached": 0,
@@ -181,7 +319,7 @@ class LocalInventoryManager:
             "obsolete_removed": 0,
             "obsolete_errors_removed": 0,
             "cleanup_performed": False,
-        }
+        })
 
         seen = set()
 
@@ -191,6 +329,11 @@ class LocalInventoryManager:
 
             if limit is not None and stats["processed"] >= limit:
                 break
+
+            if asset["path"] in seen:
+                raise RuntimeError(
+                    "Duplicate asset in source inventory"
+                )
 
             seen.add(asset["path"])
 
@@ -299,6 +442,22 @@ class LocalInventoryManager:
 
         stats["read_GB"] = round(
             stats["bytes_read"] / 1e9, 3
+        )
+
+        stats["cache_assets"] = self.db.execute(
+            "SELECT COUNT(*) FROM assets"
+        ).fetchone()[0]
+
+        stats["cache_errors"] = self.db.execute(
+            "SELECT COUNT(*) FROM errors"
+        ).fetchone()[0]
+
+        stats["unseen_assets"] = sum(
+            1
+            for (path,) in self.db.execute(
+                "SELECT path FROM assets"
+            )
+            if path not in seen
         )
 
         return stats

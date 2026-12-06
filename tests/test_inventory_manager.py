@@ -263,3 +263,80 @@ def test_52_update_metadata(env):
     """).fetchone()[0]
 
     assert name == "renamed.jpg"
+
+
+def test_151_incremental_publication_history(env):
+
+    db, client, manager = env
+    client.items.insert(0, asset(11))
+
+    result = manager.refresh(execute=True)
+
+    row = db.execute("""
+        SELECT kind, previous_count, new_count,
+               observed_count, qualified_for_absence
+        FROM publication_history
+    """).fetchone()
+
+    assert row == (
+        "INCREMENTAL", 10, 11,
+        result["scanned"], 0
+    )
+
+
+def test_152_dry_run_no_publication_history(env):
+
+    db, client, manager = env
+
+    before = db.total_changes
+
+    manager.refresh()
+
+    assert db.total_changes == before
+
+    assert not db.execute("""
+        SELECT 1 FROM sqlite_master
+        WHERE name='publication_history'
+    """).fetchone()
+
+
+def test_153_refused_incremental_no_history(env):
+
+    db, client, manager = env
+
+    client.items.pop()
+
+    result = manager.refresh(execute=True)
+
+    assert not result["published"]
+
+    assert not db.execute("""
+        SELECT 1 FROM sqlite_master
+        WHERE name='publication_history'
+    """).fetchone()
+
+
+def test_154_incremental_history_rollback(
+    env, monkeypatch
+):
+
+    db, client, manager = env
+
+    import amazon_sync.inventory_manager as module
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError(
+            "Simulated history failure"
+        )
+
+    client.items.insert(0, asset(11))
+
+    monkeypatch.setattr(
+        module, "record_publication", fail
+    )
+
+    with pytest.raises(sqlite3.OperationalError):
+        manager.refresh(execute=True)
+
+    assert count(db) == 10
+    assert not db.in_transaction

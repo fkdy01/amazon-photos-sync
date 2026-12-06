@@ -454,7 +454,7 @@ def test_116_cache_without_database_write(env):
     assert result["hashed"] == 0
     assert result["bytes_read"] == 0
 
-    assert manager.db.total_changes == before
+    assert manager.db.total_changes == before + 2
 
     assert get_row(env)["indexed_at"] == old_indexed_at
 
@@ -530,7 +530,7 @@ def test_119_multiple_unchanged_files(env):
     assert result["processed"] == 11
     assert result["cached"] == 11
     assert result["hashed"] == 0
-    assert manager.db.total_changes == before
+    assert manager.db.total_changes == before + 2
 
 
 def add_obsolete_asset(env):
@@ -718,3 +718,148 @@ def test_128_cleanup_disabled_by_default(env):
     assert not result["cleanup_performed"]
     assert result["obsolete_removed"] == 0
     assert asset_count(env) == 2
+
+
+def test_141_no_initial_scan(env):
+
+    assert env["manager"].latest_scan() is None
+
+
+def test_142_complete_scan(env):
+
+    manager = env["manager"]
+
+    result = manager.run()
+    scan = manager.latest_scan()
+
+    assert scan["status"] == "COMPLETE"
+    assert scan["finished_at"] is not None
+    assert scan["qualified_for_absence"] == 0
+    assert result["scan_status"] == "COMPLETE"
+    assert result["processed"] == 1
+    assert result["unseen_assets"] == 0
+
+
+def test_143_partial_scan(env):
+
+    manager = env["manager"]
+
+    result = manager.run(limit=1)
+    scan = manager.latest_scan()
+
+    assert scan["status"] == "PARTIAL"
+    assert scan["scan_limit"] == 1
+    assert not result["qualified_for_absence"]
+
+
+def test_144_empty_scan(env):
+
+    env["adapter"].assets.clear()
+
+    manager = env["manager"]
+    manager.run()
+
+    assert manager.latest_scan()["status"] == "EMPTY"
+
+
+def test_145_failed_scan(env):
+
+    env["path"].unlink()
+
+    manager = env["manager"]
+
+    result = manager.run()
+
+    assert result["errors"] == 1
+    assert manager.latest_scan()["status"] == "FAILED"
+
+
+def test_146_interrupted_scan_history(env):
+
+    class InterruptedAdapter:
+
+        def iter_assets(self):
+
+            yield env["asset"]
+
+            raise KeyboardInterrupt()
+
+    manager = env["manager"]
+    manager.adapter = InterruptedAdapter()
+
+    with pytest.raises(KeyboardInterrupt):
+        manager.run()
+
+    scan = manager.latest_scan()
+
+    assert scan["status"] == "INTERRUPTED"
+    assert scan["finished_at"] is not None
+
+
+def test_147_running_scan_persistence(env):
+
+    manager = env["manager"]
+
+    scan_id = manager.start_scan(None, False)
+
+    with LocalInventoryManager(
+        env["adapter"], env["db"]
+    ) as reopened:
+
+        scan = reopened.latest_scan()
+
+        assert scan["scan_id"] == scan_id
+        assert scan["status"] == "RUNNING"
+        assert scan["finished_at"] is None
+        assert scan["qualified_for_absence"] == 0
+
+
+def test_148_multiple_scan_history(env):
+
+    manager = env["manager"]
+
+    first = manager.run()
+    second = manager.run()
+
+    assert first["scan_id"] != second["scan_id"]
+
+    rows = manager.db.execute("""
+        SELECT status
+        FROM scan_history
+        ORDER BY scan_id
+    """).fetchall()
+
+    assert [r["status"] for r in rows] == [
+        "COMPLETE",
+        "COMPLETE",
+    ]
+
+
+def test_149_adapter_initialization_failure(env):
+
+    def factory():
+        raise RuntimeError("Disk not mounted")
+
+    manager = env["manager"]
+
+    with pytest.raises(RuntimeError):
+        manager.run(adapter_factory=factory)
+
+    scan = manager.latest_scan()
+
+    assert scan["status"] == "FAILED"
+    assert "Disk not mounted" in scan["error_message"]
+    assert scan["qualified_for_absence"] == 0
+
+
+def test_150_unseen_assets_without_cleanup(env):
+
+    add_obsolete_asset(env)
+
+    manager = env["manager"]
+    result = manager.run()
+
+    assert result["unseen_assets"] == 1
+    assert result["cache_assets"] == 2
+    assert result["obsolete_removed"] == 0
+    assert not result["qualified_for_absence"]

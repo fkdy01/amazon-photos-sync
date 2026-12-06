@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timezone
 
 from .exceptions import ProtocolError
+from .inventory_history import record_publication
 
 
 def now():
@@ -73,6 +74,8 @@ class InventoryManager:
         execute=False,
         max_pages=50,
     ):
+
+        started_at = now()
 
         self.client.authenticate()
 
@@ -185,6 +188,8 @@ class InventoryManager:
 
             time.sleep(self.delay)
 
+        finished_at = now()
+
         added = sum(
             aid not in known
             for aid in changes
@@ -223,6 +228,8 @@ class InventoryManager:
 
             with self.db:
 
+                self.db.execute("BEGIN IMMEDIATE")
+
                 self.db.executemany("""
                     INSERT INTO assets (
                         amazon_id,
@@ -249,6 +256,28 @@ class InventoryManager:
                         indexed_at = excluded.indexed_at
                 """, changes.values())
 
+                final_count = self.db.execute(
+                    "SELECT COUNT(*) FROM assets"
+                ).fetchone()[0]
+
+                if final_count != projected_count:
+                    raise ProtocolError(
+                        "Publication count mismatch"
+                    )
+
+                publication_id = record_publication(
+                    self.db,
+                    kind="INCREMENTAL",
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    previous_count=local_count,
+                    new_count=final_count,
+                    observed_count=len(seen),
+                    report=result | {"published": True},
+                )
+
             result["published"] = True
+            result["publication_id"] = publication_id
+            result["qualified_for_absence"] = False
 
         return result

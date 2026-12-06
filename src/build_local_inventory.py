@@ -37,20 +37,19 @@ if args.cleanup and not args.full:
 if args.limit < 1:
     parser.error("Invalid limit")
 
-adapter = DiskoptimAdapter(
-    ROOT / "config/local_scope.json"
-)
-
 with execution_lock(ROOT / "data/local.lock"):
 
     with LocalInventoryManager(
-        adapter,
+        None,
         ROOT / "data/local.db",
     ) as manager:
 
         result = manager.run(
             limit=None if args.full else args.limit,
             cleanup=args.cleanup,
+            adapter_factory=lambda: DiskoptimAdapter(
+                ROOT / "config/local_scope.json"
+            ),
         )
 
         print("\n--- BILAN LOCAL ---")
