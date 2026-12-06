@@ -74,7 +74,9 @@ class LocalInventoryManager:
 
         cached = self.db.execute("""
             SELECT size, mtime_ns, ctime_ns,
-                   device, inode, md5
+                   device, inode, md5,
+                   relative_path, filename,
+                   kind, extension, capture_date
             FROM assets
             WHERE path=?
         """, (str(path),)).fetchone()
@@ -104,6 +106,27 @@ class LocalInventoryManager:
 
         if fingerprint(path.stat()) != current:
             raise OSError("File changed after reading")
+
+        if reused:
+
+            metadata_unchanged = all(
+                cached[key] == asset[key]
+                for key in (
+                    "relative_path",
+                    "filename",
+                    "kind",
+                    "extension",
+                    "capture_date",
+                )
+            )
+
+            pending_error = self.db.execute(
+                "SELECT 1 FROM errors WHERE path=?",
+                (str(path),)
+            ).fetchone()
+
+            if metadata_unchanged and not pending_error:
+                return True, before.st_size
 
         with self.db:
 

@@ -1,0 +1,533 @@
+import os
+import sys
+import hashlib
+import sqlite3
+
+from pathlib import Path
+from contextlib import closing
+
+import pytest
+
+sys.path.insert(
+    0,
+    str(Path(__file__).resolve().parents[1] / "src")
+)
+
+from amazon_sync.local_inventory import (
+    LocalInventoryManager,
+)
+
+
+class FakeAdapter:
+
+    def __init__(self, assets):
+        self.assets = assets
+
+    def iter_assets(self):
+        yield from self.assets
+
+
+def make_asset(root, name="test.jpg", content=b"photo"):
+
+    path = root / name
+    path.write_bytes(content)
+
+    return {
+        "path": str(path),
+        "relative_path": "Photos totales/" + name,
+        "filename": name,
+        "kind": "PHOTO",
+        "extension": Path(name).suffix.lower(),
+        "capture_date": "2020-06-15",
+        "indexed_size": len(content),
+    }
+
+
+@pytest.fixture
+def env(tmp_path):
+
+    root = tmp_path / "photos"
+    root.mkdir()
+
+    asset = make_asset(root)
+
+    db = tmp_path / "local.db"
+
+    adapter = FakeAdapter([asset])
+
+    with LocalInventoryManager(
+        adapter, db
+    ) as manager:
+
+        yield {
+            "root": root,
+            "asset": asset,
+            "path": Path(asset["path"]),
+            "db": db,
+            "adapter": adapter,
+            "manager": manager,
+        }
+
+
+def get_row(env):
+
+    return env["manager"].db.execute("""
+        SELECT * FROM assets
+        WHERE path=?
+    """, (str(env["path"]),)).fetchone()
+
+
+def test_97_initialization(env):
+
+    tables = {
+        row[0]
+        for row in env["manager"].db.execute("""
+            SELECT name FROM sqlite_master
+            WHERE type='table'
+        """)
+    }
+
+    assert "assets" in tables
+    assert "errors" in tables
+
+
+def test_98_md5_accuracy(env):
+
+    result = env["manager"].run()
+
+    assert result["hashed"] == 1
+    assert result["errors"] == 0
+
+    expected = hashlib.md5(b"photo").hexdigest()
+
+    assert get_row(env)["md5"] == expected
+
+
+def test_99_metadata_mapping(env):
+
+    env["manager"].run()
+
+    row = get_row(env)
+
+    assert row["filename"] == "test.jpg"
+    assert row["kind"] == "PHOTO"
+    assert row["extension"] == ".jpg"
+    assert row["size"] == 5
+    assert row["capture_date"] == "2020-06-15"
+    assert row["relative_path"] == (
+        "Photos totales/test.jpg"
+    )
+
+
+def test_100_cache_reuse(env):
+
+    first = env["manager"].run()
+    second = env["manager"].run()
+
+    assert first["hashed"] == 1
+    assert second["hashed"] == 0
+    assert second["cached"] == 1
+    assert second["bytes_read"] == 0
+
+
+def test_101_size_change(env):
+
+    env["manager"].run()
+
+    env["path"].write_bytes(b"new photo content")
+
+    result = env["manager"].run()
+
+    assert result["hashed"] == 1
+    assert result["cached"] == 0
+
+    assert get_row(env)["md5"] == hashlib.md5(
+        b"new photo content"
+    ).hexdigest()
+
+
+def test_102_same_size_change(env):
+
+    env["manager"].run()
+
+    before = env["path"].stat()
+
+    env["path"].write_bytes(b"PHOTO")
+
+    os.utime(
+        env["path"],
+        ns=(
+            before.st_atime_ns,
+            before.st_mtime_ns + 1_000_000_000
+        )
+    )
+
+    result = env["manager"].run()
+
+    assert result["hashed"] == 1
+
+    assert get_row(env)["md5"] == hashlib.md5(
+        b"PHOTO"
+    ).hexdigest()
+
+
+def test_103_metadata_change(env):
+
+    env["manager"].run()
+
+    env["asset"]["capture_date"] = "2021-01-01"
+
+    result = env["manager"].run()
+
+    assert result["cached"] == 1
+    assert result["hashed"] == 0
+
+    assert get_row(env)["capture_date"] == (
+        "2021-01-01"
+    )
+
+
+def test_104_missing_file(env):
+
+    env["manager"].run()
+
+    env["path"].unlink()
+
+    result = env["manager"].run()
+
+    assert result["errors"] == 1
+    assert get_row(env) is None
+
+    assert env["manager"].db.execute("""
+        SELECT COUNT(*) FROM errors
+    """).fetchone()[0] == 1
+
+
+def test_105_unreadable_file(env, monkeypatch):
+
+    original = Path.open
+
+    def denied(self, *args, **kwargs):
+
+        if self == env["path"]:
+            raise PermissionError("Simulated denial")
+
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied)
+
+    result = env["manager"].run()
+
+    assert result["errors"] == 1
+    assert result["hashed"] == 0
+    assert get_row(env) is None
+
+
+def test_106_directory_refused(env):
+
+    env["path"].unlink()
+    env["path"].mkdir()
+
+    result = env["manager"].run()
+
+    assert result["errors"] == 1
+    assert get_row(env) is None
+
+
+def test_107_changed_before_read(env, monkeypatch):
+
+    original = Path.open
+
+    def changed(self, *args, **kwargs):
+
+        if self == env["path"]:
+
+            with original(self, "ab") as f:
+                f.write(b"changed")
+
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", changed)
+
+    result = env["manager"].run()
+
+    assert result["errors"] == 1
+    assert get_row(env) is None
+
+
+def test_108_changed_during_read(env, monkeypatch):
+
+    original = hashlib.file_digest
+
+    def changed(fileobj, algorithm):
+
+        digest = original(fileobj, algorithm)
+
+        with env["path"].open("ab") as f:
+            f.write(b"changed")
+
+        return digest
+
+    monkeypatch.setattr(
+        hashlib,
+        "file_digest",
+        changed
+    )
+
+    result = env["manager"].run()
+
+    assert result["errors"] == 1
+    assert get_row(env) is None
+
+
+def test_109_changed_after_read(env, monkeypatch):
+
+    original = Path.stat
+    calls = 0
+
+    def changed(self, *args, **kwargs):
+
+        nonlocal calls
+
+        if self == env["path"]:
+
+            calls += 1
+
+            if calls == 2:
+
+                with self.open("ab") as f:
+                    f.write(b"changed")
+
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", changed)
+
+    result = env["manager"].run()
+
+    assert result["errors"] == 1
+    assert get_row(env) is None
+
+
+def test_110_error_recovery(env):
+
+    env["path"].unlink()
+
+    first = env["manager"].run()
+
+    assert first["errors"] == 1
+
+    env["path"].write_bytes(b"restored")
+
+    second = env["manager"].run()
+
+    assert second["errors"] == 0
+    assert second["hashed"] == 1
+
+    assert env["manager"].db.execute("""
+        SELECT COUNT(*) FROM errors
+    """).fetchone()[0] == 0
+
+
+def test_111_scan_limit(env):
+
+    second = make_asset(
+        env["root"],
+        "second.jpg",
+        b"another photo"
+    )
+
+    env["adapter"].assets.append(second)
+
+    result = env["manager"].run(limit=1)
+
+    assert result["processed"] == 1
+    assert result["hashed"] == 1
+
+    assert env["manager"].db.execute("""
+        SELECT COUNT(*) FROM assets
+    """).fetchone()[0] == 1
+
+
+def test_112_persistent_cache(env):
+
+    env["manager"].run()
+
+    with LocalInventoryManager(
+        env["adapter"],
+        env["db"]
+    ) as reopened:
+
+        result = reopened.run()
+
+        assert result["cached"] == 1
+        assert result["hashed"] == 0
+        assert result["bytes_read"] == 0
+
+
+def test_113_progress_reporting(env, capsys):
+
+    env["adapter"].assets.clear()
+
+    for i in range(100):
+
+        env["adapter"].assets.append(
+            make_asset(
+                env["root"],
+                f"photo-{i}.jpg",
+                str(i).encode()
+            )
+        )
+
+    result = env["manager"].run()
+
+    assert result["processed"] == 100
+    assert result["hashed"] == 100
+    assert result["errors"] == 0
+
+    output = capsys.readouterr().out
+
+    assert "Fichiers=100" in output
+    assert "MD5=100" in output
+
+
+def test_114_empty_inventory(env):
+
+    env["adapter"].assets.clear()
+
+    result = env["manager"].run()
+
+    assert result["processed"] == 0
+    assert result["hashed"] == 0
+    assert result["cached"] == 0
+    assert result["errors"] == 0
+    assert result["bytes_read"] == 0
+
+
+def test_115_interrupted_scan(env):
+
+    second = make_asset(
+        env["root"],
+        "second.jpg",
+        b"second photo"
+    )
+
+    class InterruptedAdapter:
+
+        def iter_assets(self):
+
+            yield env["asset"]
+
+            raise KeyboardInterrupt()
+
+    env["manager"].adapter = InterruptedAdapter()
+
+    with pytest.raises(KeyboardInterrupt):
+
+        env["manager"].run()
+
+    with LocalInventoryManager(
+        FakeAdapter([env["asset"], second]),
+        env["db"]
+    ) as resumed:
+
+        result = resumed.run()
+
+        assert result["processed"] == 2
+        assert result["cached"] == 1
+        assert result["hashed"] == 1
+        assert result["errors"] == 0
+
+
+def test_116_cache_without_database_write(env):
+
+    manager = env["manager"]
+
+    manager.run()
+
+    before = manager.db.total_changes
+
+    old_indexed_at = get_row(env)["indexed_at"]
+
+    result = manager.run()
+
+    assert result["cached"] == 1
+    assert result["hashed"] == 0
+    assert result["bytes_read"] == 0
+
+    assert manager.db.total_changes == before
+
+    assert get_row(env)["indexed_at"] == old_indexed_at
+
+
+def test_117_metadata_update_without_hash(env):
+
+    manager = env["manager"]
+
+    manager.run()
+
+    before = manager.db.total_changes
+
+    env["asset"]["capture_date"] = "2024-01-01"
+
+    result = manager.run()
+
+    assert result["cached"] == 1
+    assert result["hashed"] == 0
+    assert result["bytes_read"] == 0
+
+    assert manager.db.total_changes > before
+
+    assert get_row(env)["capture_date"] == "2024-01-01"
+
+
+def test_118_cache_clears_previous_error(env):
+
+    manager = env["manager"]
+
+    manager.run()
+
+    with manager.db:
+
+        manager.db.execute(
+            "INSERT INTO errors VALUES (?, ?, ?)",
+            (
+                str(env["path"]),
+                "Previous error",
+                manager.now(),
+            )
+        )
+
+    result = manager.run()
+
+    assert result["cached"] == 1
+    assert result["hashed"] == 0
+
+    assert manager.db.execute(
+        "SELECT COUNT(*) FROM errors"
+    ).fetchone()[0] == 0
+
+
+def test_119_multiple_unchanged_files(env):
+
+    manager = env["manager"]
+
+    for i in range(10):
+
+        env["adapter"].assets.append(
+            make_asset(
+                env["root"],
+                f"extra-{i}.jpg",
+                str(i).encode(),
+            )
+        )
+
+    manager.run()
+
+    before = manager.db.total_changes
+
+    result = manager.run()
+
+    assert result["processed"] == 11
+    assert result["cached"] == 11
+    assert result["hashed"] == 0
+    assert manager.db.total_changes == before
