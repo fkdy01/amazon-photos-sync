@@ -205,7 +205,13 @@ class IdentityBoundClient:
         return result
 
 
-def qualify(client, reference_db, staging_db, delay=1):
+def qualify(
+    client,
+    reference_db,
+    staging_db,
+    delay=1,
+    expected_account=None,
+):
 
     started_at = now()
 
@@ -223,6 +229,13 @@ def qualify(client, reference_db, staging_db, delay=1):
         identity[1] == reference["owner"],
         "Connected account differs from reference"
     )
+
+    if expected_account is not None:
+
+        require(
+            fingerprint(identity) == expected_account,
+            "Pinned account fingerprint mismatch"
+        )
 
     bound_client = IdentityBoundClient(
         client, identity

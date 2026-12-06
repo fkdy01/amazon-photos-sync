@@ -955,3 +955,314 @@ def test_207_evidence_no_overwrite(tmp_path):
         )
 
     assert path.read_bytes() == before
+
+
+def verify_test_evidence(client, manager, evidence, when=None):
+
+    from datetime import datetime
+
+    from amazon_sync.evidence_validator import (
+        verify_evidence,
+    )
+
+    manager.db.execute("BEGIN")
+
+    try:
+
+        return verify_evidence(
+            evidence,
+            manager.db,
+            manager.db,
+            expected_account=client.expected_account,
+            current_time=when or datetime.fromisoformat(
+                evidence["finished_at"]
+            ),
+        )
+
+    finally:
+        manager.db.rollback()
+
+
+def evidence_setup(env):
+
+    client, manager = qualification_setup(env)
+
+    evidence = qualification_run(client, manager)
+
+    client.expected_account = evidence[
+        "account_fingerprint"
+    ]
+
+    return client, manager, evidence
+
+
+def test_208_verify_valid_evidence(env):
+
+    client, manager, evidence = evidence_setup(env)
+
+    result = verify_test_evidence(
+        client, manager, evidence
+    )
+
+    assert result["evidence_verified"]
+    assert result["digests_verified"]
+    assert result["freshness_verified"]
+    assert not result["publication_authorized"]
+
+
+@pytest.mark.parametrize("field,value,message", [
+    (
+        "evidence_version", 99,
+        "Unsupported evidence version"
+    ),
+    (
+        "scope", {},
+        "Evidence scope mismatch"
+    ),
+    (
+        "identity_verified", False,
+        "Identity not verified"
+    ),
+    (
+        "account_fingerprint", "a" * 64,
+        "Account fingerprint mismatch"
+    ),
+    (
+        "owner_fingerprint", "a" * 64,
+        "Owner fingerprint mismatch"
+    ),
+    (
+        "reference_digest", "a" * 64,
+        "Reference digest mismatch"
+    ),
+    (
+        "staging_digest", "a" * 64,
+        "Staging digest mismatch"
+    ),
+    (
+        "checkpoint_digest", "a" * 64,
+        "Checkpoint digest mismatch"
+    ),
+    (
+        "staging_assets", 999,
+        "Evidence count mismatch"
+    ),
+])
+def test_209_evidence_field_mismatch(
+    env, field, value, message
+):
+
+    client, manager, evidence = evidence_setup(env)
+
+    evidence[field] = value
+
+    with pytest.raises(ProtocolError, match=message):
+
+        verify_test_evidence(
+            client, manager, evidence
+        )
+
+
+def test_210_evidence_expired(env):
+
+    from datetime import datetime, timedelta
+
+    client, manager, evidence = evidence_setup(env)
+
+    when = datetime.fromisoformat(
+        evidence["finished_at"]
+    ) + timedelta(hours=2)
+
+    with pytest.raises(
+        ProtocolError,
+        match="Evidence expired"
+    ):
+
+        verify_test_evidence(
+            client, manager, evidence, when
+        )
+
+
+def test_211_future_evidence_refused(env):
+
+    from datetime import datetime, timedelta
+
+    client, manager, evidence = evidence_setup(env)
+
+    when = datetime.fromisoformat(
+        evidence["started_at"]
+    ) - timedelta(minutes=1)
+
+    with pytest.raises(
+        ProtocolError,
+        match="Inconsistent evidence chronology"
+    ):
+
+        verify_test_evidence(
+            client, manager, evidence, when
+        )
+
+
+def enroll_test_anchor(client, manager, path, expected):
+
+    from amazon_sync.account_identity import enroll_anchor
+
+    manager.db.execute("BEGIN")
+
+    try:
+
+        return enroll_anchor(
+            path,
+            client,
+            manager.db,
+            expected,
+        )
+
+    finally:
+        manager.db.rollback()
+
+
+def test_212_anchor_enrollment(env, tmp_path):
+
+    from amazon_sync.account_identity import load_anchor
+
+    client, manager, evidence = evidence_setup(env)
+    path = tmp_path / "identity.json"
+
+    anchor = enroll_test_anchor(
+        client,
+        manager,
+        path,
+        evidence["account_fingerprint"],
+    )
+
+    assert load_anchor(path) == anchor
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_213_anchor_wrong_account(env, tmp_path):
+
+    client, manager, evidence = evidence_setup(env)
+    path = tmp_path / "identity.json"
+
+    with pytest.raises(
+        ProtocolError,
+        match="Account fingerprint mismatch"
+    ):
+
+        enroll_test_anchor(
+            client, manager, path, "a" * 64
+        )
+
+    assert not path.exists()
+
+
+def test_214_anchor_no_overwrite(env, tmp_path):
+
+    client, manager, evidence = evidence_setup(env)
+    path = tmp_path / "identity.json"
+
+    expected = evidence["account_fingerprint"]
+
+    enroll_test_anchor(
+        client, manager, path, expected
+    )
+
+    before = path.read_bytes()
+
+    with pytest.raises(
+        ProtocolError,
+        match="Identity anchor already exists"
+    ):
+
+        enroll_test_anchor(
+            client, manager, path, expected
+        )
+
+    assert path.read_bytes() == before
+
+
+def test_215_missing_anchor(tmp_path):
+
+    from amazon_sync.account_identity import load_anchor
+
+    with pytest.raises(ProtocolError):
+
+        load_anchor(tmp_path / "missing.json")
+
+
+def test_216_insecure_anchor_permissions(tmp_path):
+
+    from amazon_sync.account_identity import load_anchor
+
+    path = tmp_path / "identity.json"
+
+    path.write_text("{}")
+    path.chmod(0o644)
+
+    with pytest.raises(
+        ProtocolError,
+        match="Invalid identity file permissions"
+    ):
+
+        load_anchor(path)
+
+
+def test_217_malformed_anchor(tmp_path):
+
+    from amazon_sync.account_identity import load_anchor
+
+    path = tmp_path / "identity.json"
+
+    path.write_text("{}")
+    path.chmod(0o600)
+
+    with pytest.raises(
+        ProtocolError,
+        match="Invalid identity anchor"
+    ):
+
+        load_anchor(path)
+
+
+def test_218_symlink_anchor_refused(tmp_path):
+
+    from amazon_sync.account_identity import load_anchor
+
+    target = tmp_path / "target.json"
+    target.write_text("{}")
+    target.chmod(0o600)
+
+    path = tmp_path / "identity.json"
+    path.symlink_to(target)
+
+    with pytest.raises(ProtocolError):
+
+        load_anchor(path)
+
+
+def test_219_qualification_wrong_pinned_account(env):
+
+    from amazon_sync.inventory_qualification import qualify
+
+    client, manager = qualification_setup(env)
+
+    manager.db.execute("BEGIN")
+
+    try:
+
+        with pytest.raises(
+            ProtocolError,
+            match="Pinned account fingerprint mismatch"
+        ):
+
+            qualify(
+                client,
+                manager.db,
+                manager.db,
+                delay=0,
+                expected_account="a" * 64,
+            )
+
+    finally:
+        manager.db.rollback()

@@ -6,6 +6,8 @@ from pathlib import Path
 from contextlib import ExitStack, closing
 
 from amazon_sync.browser_client import BrowserAmazonClient
+from amazon_sync.account_identity import load_anchor
+from amazon_sync.qualification_history import qualification_attempt
 
 from amazon_sync.inventory_qualification import (
     qualify,
@@ -25,6 +27,8 @@ DATA = ROOT / "data"
 REFERENCE = DATA / "amazon.db"
 STAGING = DATA / "amazon-staging-browser.db"
 EVIDENCE = DATA / "validation-evidence"
+ANCHOR = DATA / "account-identity.json"
+HISTORY = DATA / "qualification-attempts.db"
 
 
 def open_read_only(stack, path):
@@ -56,57 +60,70 @@ def main():
 
     with execution_lock(DATA / "inventory.lock"):
 
-        with ExitStack() as stack:
+        with qualification_attempt(HISTORY) as attempt:
 
-            reference = open_read_only(
-                stack, REFERENCE
-            )
+            with ExitStack() as stack:
 
-            staging = open_read_only(
-                stack, STAGING
-            )
-
-            checkpoint = validate_checkpoint(
-                staging
-            )
-
-            if checkpoint["status"] != "COMPLETE":
-
-                raise ProtocolError(
-                    "Complete staging required"
+                reference = open_read_only(
+                    stack, REFERENCE
                 )
 
-            print("=== PREFLIGHT ===")
-
-            print(json.dumps(
-                checkpoint,
-                indent=2
-            ))
-
-            print("\n=== QUALIFICATION ===")
-
-            with BrowserAmazonClient() as client:
-
-                evidence = qualify(
-                    client,
-                    reference,
-                    staging,
-                    delay=1,
+                staging = open_read_only(
+                    stack, STAGING
                 )
 
-            path = save_evidence(
-                EVIDENCE,
-                evidence,
-            )
+                checkpoint = validate_checkpoint(
+                    staging
+                )
 
-            print("\n=== PREUVE PERSISTANTE ===")
+                if checkpoint["status"] != "COMPLETE":
 
-            print(json.dumps(
-                evidence,
-                indent=2
-            ))
+                    raise ProtocolError(
+                        "Complete staging required"
+                    )
 
-            print("\nEvidence :", path)
+                print("=== PREFLIGHT ===")
+
+                print(json.dumps(
+                    checkpoint,
+                    indent=2
+                ))
+
+                anchor = load_anchor(ANCHOR)
+
+                print("Identity anchor loaded : OK")
+
+                print("\n=== QUALIFICATION ===")
+
+                with BrowserAmazonClient() as client:
+
+                    evidence = qualify(
+                        client,
+                        reference,
+                        staging,
+                        delay=1,
+                        expected_account=anchor[
+                            "account_fingerprint"
+                        ],
+                    )
+
+                evidence["attempt_id"] = attempt.attempt_id
+
+                path = save_evidence(
+                    EVIDENCE,
+                    evidence,
+                )
+
+                print("\n=== PREUVE PERSISTANTE ===")
+
+                print(json.dumps(
+                    evidence,
+                    indent=2
+                ))
+
+                attempt.complete(evidence)
+
+                print("\nEvidence :", path)
 
     print("\nINVENTORY_QUALIFICATION_OK")
     print("Aucune publication effectuee")
