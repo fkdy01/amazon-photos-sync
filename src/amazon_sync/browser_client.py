@@ -148,7 +148,7 @@ class BrowserAmazonClient:
 
             raise AuthenticationError(
                 "Browser session unavailable"
-            ) from None
+            ) 
 
         return self
 

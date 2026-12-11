@@ -155,25 +155,44 @@ class FullInventoryManager:
             ORDER BY offset
         """).fetchall()
 
-        # Revalidation de toutes les pages
-        # deja collectees avant la reprise.
+        # Compare the complete collected prefix by ID. Amazon may reorder
+        # equal-date results without changing the inventory's contents.
+        from .staging_validator import validate_checkpoint
 
-        for page in pages:
+        validate_checkpoint(self.db)
+
+        seen = set()
+        for index, page in enumerate(pages, 1):
 
             total, rows = self.fetch(
                 page["offset"]
             )
 
-            if (
-                total != state["expected_count"]
-                or self.signature(rows) != page["ids"]
-            ):
+            if total != state["expected_count"] or len(rows) != page["count"]:
                 raise ProtocolError(
                     "Inventory changed: "
                     "staging must be rebuilt"
                 )
 
+            for row in rows:
+                if row[0] in seen:
+                    raise ProtocolError("Duplicate asset during resume validation")
+                cached = self.db.execute("""
+                    SELECT amazon_id, filename, md5, size, mime_type,
+                           created_date, modified_date, capture_date
+                    FROM assets WHERE amazon_id=?
+                """, (row[0],)).fetchone()
+                if cached is None or tuple(cached) != row[:8]:
+                    raise ProtocolError("Collected prefix changed: staging must be rebuilt")
+                seen.add(row[0])
+
+            if index % 10 == 0:
+                print(f"Resume pages={index}/{len(pages)} assets={len(seen)}", flush=True)
+
             time.sleep(self.delay)
+
+        if len(seen) != state["next_offset"]:
+            raise ProtocolError("Resume validation coverage mismatch")
 
         print(
             "Resume validation : OK",
@@ -206,14 +225,22 @@ class FullInventoryManager:
             ):
                 return state
 
-            total, rows = self.fetch(offset)
-
             expected = state["expected_count"]
-
-            if expected is not None and total != expected:
-                raise ProtocolError(
-                    "Remote count changed"
+            for attempt in range(3):
+                total, rows = self.fetch(offset)
+                if expected is not None and total != expected:
+                    raise ProtocolError("Remote count changed")
+                ids = [row[0] for row in rows]
+                duplicate = len(ids) != len(set(ids)) or any(
+                    self.db.execute("SELECT 1 FROM assets WHERE amazon_id=?", (aid,)).fetchone()
+                    for aid in ids
                 )
+                if not duplicate:
+                    break
+                if attempt == 2:
+                    raise ProtocolError("Duplicate asset or page after retries")
+                print(f"Duplicate page at offset={offset}; retry={attempt + 1}/2", flush=True)
+                time.sleep(self.delay)
 
             next_offset = offset + len(rows)
             completed = int(next_offset == total)

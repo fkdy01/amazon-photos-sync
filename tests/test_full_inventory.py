@@ -235,6 +235,58 @@ def test_62_resume_changed_metadata(env):
     assert manager.state()["next_offset"] == 4
 
 
+def test_resume_accepts_reordering_within_collected_prefix(env):
+    client, manager, _ = env
+    manager.run(max_pages=2)
+    client.items[:4] = reversed(client.items[:4])
+    assert manager.run()["completed"] == 1
+    assert count(manager) == 10
+
+
+def test_resume_refuses_movement_across_collected_boundary(env):
+    client, manager, _ = env
+    manager.run(max_pages=2)
+    client.items[0], client.items[4] = client.items[4], client.items[0]
+    with pytest.raises(ProtocolError, match="prefix changed"):
+        manager.run()
+    assert manager.state()["next_offset"] == 4
+
+
+def test_resume_refuses_duplicate_prefix(env):
+    client, manager, _ = env
+    manager.run(max_pages=2)
+    client.mode = "duplicate_page"
+    with pytest.raises(ProtocolError, match="Duplicate asset during resume"):
+        manager.run()
+
+
+def test_resume_refuses_mime_change(env):
+    client, manager, _ = env
+    manager.run(max_pages=2)
+    client.items[0]["contentProperties"]["contentType"] = "image/png"
+    with pytest.raises(ProtocolError, match="prefix changed"):
+        manager.run()
+
+
+def test_transient_duplicate_page_is_refetched_without_partial_insert(env):
+    client, manager, _ = env
+    original = client.search
+    attempts = 0
+
+    def search(offset=0, limit=200):
+        nonlocal attempts
+        if offset == 2:
+            attempts += 1
+            if attempts == 1:
+                return original(0, limit)
+        return original(offset, limit)
+
+    client.search = search
+    assert manager.run()["completed"] == 1
+    assert attempts == 2
+    assert count(manager) == 10
+
+
 def test_63_unexpected_empty_page(env):
 
     client, manager, path = env
