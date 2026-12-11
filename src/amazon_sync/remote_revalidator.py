@@ -53,27 +53,53 @@ class RemoteRevalidator:
 
         for offset, signature, count in pages:
 
-            result = self.client.search(
-                offset=offset,
-                limit=page_size,
-            )
+            for attempt in range(3):
 
-            if int(result["count"]) != expected:
-
-                raise ProtocolError(
-                    "Remote count changed"
+                result = self.client.search(
+                    offset=offset,
+                    limit=page_size,
                 )
 
-            rows = [
-                InventoryManager.normalize(item)
-                for item in result["data"]
-            ]
+                if int(result["count"]) != expected:
+                    raise ProtocolError(
+                        "Remote count changed"
+                    )
 
-            if len(rows) != count:
+                rows = [
+                    InventoryManager.normalize(item)
+                    for item in result["data"]
+                ]
 
-                raise ProtocolError(
-                    f"Page length changed: {offset}"
+                if len(rows) != count:
+                    raise ProtocolError(
+                        f"Page length changed: {offset}"
+                    )
+
+                if not order_independent:
+                    break
+
+                ids = [row[0] for row in rows]
+
+                duplicate = (
+                    len(ids) != len(set(ids))
+                    or bool(seen.intersection(ids))
                 )
+
+                if not duplicate:
+                    break
+
+                if attempt == 2:
+                    raise ProtocolError(
+                        "Duplicate remote asset"
+                    )
+
+                print(
+                    f"Duplicate page at offset={offset}; "
+                    f"retry={attempt + 1}/2",
+                    flush=True,
+                )
+
+                time.sleep(self.delay)
 
             if FullInventoryManager.signature(
                 rows
