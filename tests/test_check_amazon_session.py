@@ -434,3 +434,99 @@ def test_exit_codes_and_privacy(tmp_path, capsys):
     assert len(line.encode()) <= 4096
     for secret in forbidden:
         assert secret not in line
+
+
+def test_rate_limited_with_retry_after(tmp_path):
+
+    fake = FakeBrowserClient(
+        search_error=TransientError(
+            "Temporary error: HTTP 429",
+            retry_after_seconds=30,
+        )
+    )
+    result = run(tmp_path, fake)
+
+    assert result["status"] == "FAIL"
+    assert result["error_code"] == "REMOTE_RATE_LIMITED"
+    assert result["retry_after_seconds"] == 30
+
+
+def test_transient_with_retry_after(tmp_path):
+
+    fake = FakeBrowserClient(
+        search_error=TransientError(
+            "Temporary error: HTTP 503",
+            retry_after_seconds=120,
+        )
+    )
+    result = run(tmp_path, fake)
+
+    assert result["status"] == "FAIL"
+    assert result["error_code"] == "REMOTE_TRANSIENT"
+    assert result["retry_after_seconds"] == 120
+
+
+def test_retry_after_strict_validation(tmp_path):
+
+    for value in (True, False, -1, 1.5, "30", None):
+
+        fake = FakeBrowserClient(
+            search_error=TransientError(
+                "Temporary error: HTTP 429",
+                retry_after_seconds=value,
+            )
+        )
+        result = run(tmp_path, fake)
+
+        assert result["error_code"] == "REMOTE_RATE_LIMITED"
+        assert result["retry_after_seconds"] is None
+
+
+def test_retry_after_unknown_result(tmp_path):
+
+    fake = FakeBrowserClient(
+        search_error=TransientError(
+            "Browser request failed",
+            retry_after_seconds=30,
+        )
+    )
+    result = run(tmp_path, fake)
+
+    assert result["error_code"] == "ENGINE_RESULT_UNKNOWN"
+    assert result["retry_after_seconds"] is None
+
+
+def test_retry_after_max_bound(tmp_path):
+
+    for value, expected in (
+        (2147483647, 2147483647),
+        (2147483648, None),
+        (99999999999, None),
+    ):
+
+        fake = FakeBrowserClient(
+            search_error=TransientError(
+                "Temporary error: HTTP 429",
+                retry_after_seconds=value,
+            )
+        )
+        result = run(tmp_path, fake)
+
+        assert result["error_code"] == "REMOTE_RATE_LIMITED"
+        assert result["retry_after_seconds"] == expected
+        assert "retry_after_present" not in result
+
+
+def test_retry_after_not_leaked_on_close_failure(tmp_path):
+
+    fake = FakeBrowserClient(
+        search_error=TransientError(
+            "Temporary error: HTTP 429",
+            retry_after_seconds=30,
+        ),
+        close_error=RuntimeError("stuck"),
+    )
+    result = run(tmp_path, fake)
+
+    assert result["error_code"] == "ENGINE_RESULT_UNKNOWN"
+    assert result["retry_after_seconds"] is None

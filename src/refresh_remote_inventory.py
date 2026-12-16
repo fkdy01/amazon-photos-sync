@@ -24,7 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 
 
-def refresh(staging, headed=False, execute=False):
+def refresh(staging, headed=False, execute=False, *, on_event=None,
+            page_size=200):
+
+    def emit(phase, status, **counters):
+        if on_event is not None:
+            on_event({"phase": phase, "status": status, **counters})
+
     os.umask(0o077)
     anchor_path = DATA / "account-identity.json"
     history_path = DATA / "qualification-attempts.db"
@@ -38,17 +44,22 @@ def refresh(staging, headed=False, execute=False):
 
     with execution_lock(DATA / "inventory.lock"):
         with qualification_attempt(history_path) as attempt:
+            emit("collection", "started")
             with BrowserAmazonClient(headless=not headed) as client:
                 identity = read_identity(client)
                 require(fingerprint(identity) == anchor["account_fingerprint"],
                         "Account mismatch")
                 with FullInventoryManager(
-                    IdentityBoundClient(client, identity), staging, delay=1,
+                    IdentityBoundClient(client, identity), staging,
+                    page_size=page_size, delay=1,
                 ) as manager:
                     result = manager.run()
                     require(result["completed"] == 1, "Incomplete collection")
                     print("COLLECTION_OK", result["expected_count"], flush=True)
+                    emit("collection", "ok",
+                         observed=result["expected_count"])
 
+                emit("qualification", "started")
                 with ExitStack() as stack:
                     connections = []
                     for path in (reference, staging):
@@ -67,6 +78,12 @@ def refresh(staging, headed=False, execute=False):
                 attempt.complete(evidence)
                 print("Qualification :", evidence_path, flush=True)
 
+        emit("qualification", "ok",
+             reference=evidence["reference_assets"],
+             observed=evidence["staging_assets"],
+             qualified_at=evidence["finished_at"])
+
+    emit("publication", "started")
     publisher = QualifiedInventoryPublisher(reference, staging, DATA / "backups")
     report = publisher.publish(
         evidence=evidence, anchor_path=anchor_path,
@@ -74,6 +91,11 @@ def refresh(staging, headed=False, execute=False):
     )
     print(json.dumps(report, indent=2), flush=True)
     print("REMOTE_REFRESH_OK" if execute else "REMOTE_REFRESH_DRY_RUN_OK", flush=True)
+    emit("publication", "ok",
+         added=report["added"],
+         published=report["published"],
+         published_at=report.get("published_at"))
+    return {"evidence": evidence, "report": report}
 
 
 if __name__ == "__main__":

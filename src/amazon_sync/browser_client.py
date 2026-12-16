@@ -1,4 +1,7 @@
+import math
 from contextlib import ExitStack
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,6 +17,63 @@ from .exceptions import (
     ProtocolError,
     TransientError,
 )
+
+
+RETRY_AFTER_MAX_SECONDS = 2147483647
+
+
+def retry_after_seconds(value, now=None):
+
+    """Convertit Retry-After en secondes entieres non negatives.
+
+    Formats acceptes : delai entier en secondes ou date HTTP.
+    Une date future est arrondie a la seconde superieure, une
+    date passee valide est ramenee a 0. Retourne None si
+    l'en-tete est absent, invalide, non representable ou
+    superieur a RETRY_AFTER_MAX_SECONDS.
+    """
+
+    if not isinstance(value, str):
+        return None
+
+    text = value.strip()
+
+    if not text:
+        return None
+
+    if text.isascii() and text.isdigit():
+        try:
+            seconds = int(text)
+        except ValueError:
+            return None
+
+        if seconds > RETRY_AFTER_MAX_SECONDS:
+            return None
+
+        return seconds
+
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if parsed.tzinfo is None:
+        return None
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    delta = (parsed - now).total_seconds()
+
+    if delta <= 0:
+        return 0
+
+    seconds = math.ceil(delta)
+
+    if seconds > RETRY_AFTER_MAX_SECONDS:
+        return None
+
+    return seconds
 
 
 class BrowserAmazonClient:
@@ -192,6 +252,16 @@ class BrowserAmazonClient:
                     });
 
                     if (!response.ok) {
+                        if (
+                            response.status === 429 ||
+                            response.status === 503
+                        ) {
+                            return {
+                                status: response.status,
+                                retry_after:
+                                    response.headers.get("Retry-After"),
+                            };
+                        }
                         return {status: response.status};
                     }
 
@@ -224,8 +294,19 @@ class BrowserAmazonClient:
             )
 
         if status in AmazonClient.TRANSIENT_CODES:
+
+            present = None
+            if status in (429, 503) and "retry_after" in result:
+                present = result["retry_after"] is not None
+
             raise TransientError(
-                f"Temporary error: HTTP {status}"
+                f"Temporary error: HTTP {status}",
+                retry_after_seconds=(
+                    retry_after_seconds(result.get("retry_after"))
+                    if status in (429, 503)
+                    else None
+                ),
+                retry_after_present=present,
             )
 
         if status != 200:

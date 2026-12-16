@@ -216,9 +216,16 @@ class QualifiedInventoryPublisher(InventoryPublisher):
                     report=report | {"published": True},
                 )
 
+                published_at = reference.execute(
+                    "SELECT published_at FROM publication_history "
+                    "WHERE publication_id=?",
+                    (publication_id,),
+                ).fetchone()[0]
+
                 reference.commit()
 
                 report["published"] = True
                 report["publication_id"] = publication_id
+                report["published_at"] = published_at
 
                 return report

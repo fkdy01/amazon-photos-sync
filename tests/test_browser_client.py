@@ -1,4 +1,6 @@
 import sys
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,10 @@ sys.path.insert(
     str(Path(__file__).resolve().parents[1] / "src")
 )
 
-from amazon_sync.browser_client import BrowserAmazonClient
+from amazon_sync.browser_client import (
+    BrowserAmazonClient,
+    retry_after_seconds,
+)
 
 from amazon_sync.exceptions import (
     AuthenticationError,
@@ -202,3 +207,260 @@ def test_188_close(client):
 
     # Fermeture idempotente.
     client.close()
+
+
+def test_189_retry_after_numeric(client):
+
+    client._page = FakePage({
+        "status": 429,
+        "retry_after": "30",
+    })
+
+    with pytest.raises(TransientError) as caught:
+
+        client.authenticate()
+
+    assert caught.value.retry_after_seconds == 30
+    assert str(caught.value) == "Temporary error: HTTP 429"
+    assert "30" not in str(caught.value)
+
+
+def test_190_retry_after_service_unavailable(client):
+
+    client._page = FakePage({
+        "status": 503,
+        "retry_after": "120",
+    })
+
+    with pytest.raises(TransientError) as caught:
+
+        client.authenticate()
+
+    assert caught.value.retry_after_seconds == 120
+    assert str(caught.value) == "Temporary error: HTTP 503"
+
+
+def test_191_retry_after_missing(client):
+
+    for status in (429, 503):
+
+        client._page = FakePage({"status": status})
+
+        with pytest.raises(TransientError) as caught:
+
+            client.authenticate()
+
+        assert caught.value.retry_after_seconds is None
+
+
+def test_192_retry_after_non_target_status(client):
+
+    client._page = FakePage({
+        "status": 500,
+        "retry_after": "30",
+    })
+
+    with pytest.raises(TransientError) as caught:
+
+        client.authenticate()
+
+    assert caught.value.retry_after_seconds is None
+
+
+RETRY_AFTER_NOW = datetime(
+    2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc
+)
+
+RETRY_AFTER_CASES = [
+    ("zero", "0", None, 0),
+    ("seconds", "120", None, 120),
+    ("padded", " 45 ", None, 45),
+    ("fractional", "3.5", None, None),
+    ("negative", "-5", None, None),
+    ("signed", "+30", None, None),
+    ("invalid", "abc", None, None),
+    ("empty", "", None, None),
+    ("none_value", None, None, None),
+    ("boolean", True, None, None),
+    ("huge_digits", "9" * 5000, None, None),
+    (
+        "future_date",
+        "Wed, 16 Dec 2026 12:30:01 GMT",
+        RETRY_AFTER_NOW,
+        1801,
+    ),
+    (
+        "future_date_round_up",
+        "Wed, 16 Dec 2026 12:00:30 GMT",
+        datetime(
+            2026, 12, 16, 12, 0, 0, 400000,
+            tzinfo=timezone.utc,
+        ),
+        30,
+    ),
+    (
+        "future_date_exact",
+        "Wed, 16 Dec 2026 12:00:00 GMT",
+        RETRY_AFTER_NOW,
+        0,
+    ),
+    (
+        "past_date",
+        "Wed, 16 Dec 2026 11:00:00 GMT",
+        RETRY_AFTER_NOW,
+        0,
+    ),
+    (
+        "naive_date",
+        "Wed, 16 Dec 2026 13:00:00",
+        RETRY_AFTER_NOW,
+        None,
+    ),
+    (
+        "year_out_of_range",
+        "Tue, 01 Jan 99999 00:00:00 GMT",
+        RETRY_AFTER_NOW,
+        None,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "identifier, value, now, expected",
+    RETRY_AFTER_CASES,
+    ids=[case[0] for case in RETRY_AFTER_CASES],
+)
+def test_193_retry_after_conversion(
+    identifier, value, now, expected,
+):
+
+    assert retry_after_seconds(value, now) == expected
+
+
+def test_194_transient_error_compat():
+
+    exc = TransientError("Temporary error: HTTP 500")
+
+    assert str(exc) == "Temporary error: HTTP 500"
+    assert exc.args == ("Temporary error: HTTP 500",)
+    assert exc.retry_after_seconds is None
+
+    carried = TransientError(
+        "Browser request failed",
+        retry_after_seconds=7,
+    )
+
+    assert str(carried) == "Browser request failed"
+    assert carried.args == ("Browser request failed",)
+    assert carried.retry_after_seconds == 7
+
+
+def test_195_retry_after_present_valid(client):
+
+    client._page = FakePage({
+        "status": 429,
+        "retry_after": "30",
+    })
+
+    with pytest.raises(TransientError) as caught:
+
+        client.authenticate()
+
+    assert caught.value.retry_after_present is True
+    assert caught.value.retry_after_seconds == 30
+
+
+def test_196_retry_after_present_invalid(client):
+
+    for value in ("abc", "", "   "):
+
+        client._page = FakePage({
+            "status": 429,
+            "retry_after": value,
+        })
+
+        with pytest.raises(TransientError) as caught:
+
+            client.authenticate()
+
+        assert caught.value.retry_after_present is True
+        assert caught.value.retry_after_seconds is None
+
+
+def test_197_retry_after_absent(client):
+
+    for status in (429, 503):
+
+        client._page = FakePage({
+            "status": status,
+            "retry_after": None,
+        })
+
+        with pytest.raises(TransientError) as caught:
+
+            client.authenticate()
+
+        assert caught.value.retry_after_present is False
+        assert caught.value.retry_after_seconds is None
+
+
+def test_198_retry_after_presence_indeterminate(client):
+
+    client._page = FakePage({"status": 429})
+
+    with pytest.raises(TransientError) as caught:
+
+        client.authenticate()
+
+    assert caught.value.retry_after_present is None
+
+    client._page = FakePage({
+        "status": 500,
+        "retry_after": "30",
+    })
+
+    with pytest.raises(TransientError) as caught:
+
+        client.authenticate()
+
+    assert caught.value.retry_after_present is None
+    assert caught.value.retry_after_seconds is None
+
+
+def test_199_retry_after_max_bound():
+
+    assert retry_after_seconds("2147483647") == 2147483647
+    assert retry_after_seconds("2147483648") is None
+    assert retry_after_seconds("99999999999") is None
+
+    now = datetime(
+        2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc,
+    )
+
+    at_bound = format_datetime(
+        now + timedelta(seconds=2147483647),
+        usegmt=True,
+    )
+    beyond_bound = format_datetime(
+        now + timedelta(seconds=2147483648),
+        usegmt=True,
+    )
+
+    assert retry_after_seconds(at_bound, now) == 2147483647
+    assert retry_after_seconds(beyond_bound, now) is None
+
+
+def test_200_transient_error_present_default():
+
+    exc = TransientError("Temporary error: HTTP 500")
+
+    assert exc.retry_after_seconds is None
+    assert exc.retry_after_present is None
+
+    carried = TransientError(
+        "Browser request failed",
+        retry_after_present=True,
+    )
+
+    assert carried.retry_after_seconds is None
+    assert carried.retry_after_present is True

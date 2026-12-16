@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 
 SEARCH_LIMIT = 5
+RETRY_AFTER_MAX_SECONDS = 2147483647
 
 PROFILE_MISSING = "Browser profile missing"
 LOCK_BUSY_MESSAGE = "Un autre gestionnaire est actif"
@@ -57,7 +58,19 @@ class _OwnerMismatch(Exception):
     """Empreintes de compte ou de propriétaire différentes."""
 
 
-def _report(checks, status, error_code):
+def _retry_after_value(exc):
+
+    """Delai strictement valide transporte par TransientError."""
+
+    value = getattr(exc, "retry_after_seconds", None)
+
+    if type(value) is int and 0 <= value <= RETRY_AFTER_MAX_SECONDS:
+        return value
+
+    return None
+
+
+def _report(checks, status, error_code, retry_after=None):
 
     return {
         "version": 1,
@@ -65,7 +78,7 @@ def _report(checks, status, error_code):
         "status": status,
         "checks": checks,
         "error_code": error_code,
-        "retry_after_seconds": None,
+        "retry_after_seconds": retry_after,
     }
 
 
@@ -97,6 +110,7 @@ def session_check(
 
     status = "OK"
     error_code = None
+    retry_after = None
 
     try:
         try:
@@ -142,8 +156,10 @@ def session_check(
             message = str(exc)
             if message == RATE_LIMITED_MESSAGE:
                 status, error_code = "FAIL", "REMOTE_RATE_LIMITED"
+                retry_after = _retry_after_value(exc)
             elif message in TRANSIENT_MESSAGES:
                 status, error_code = "FAIL", "REMOTE_TRANSIENT"
+                retry_after = _retry_after_value(exc)
             else:
                 status, error_code = "FAIL", "ENGINE_RESULT_UNKNOWN"
 
@@ -171,7 +187,17 @@ def session_check(
         except Exception:
             status, error_code = "FAIL", "ENGINE_RESULT_UNKNOWN"
 
-    return _report(checks, status, error_code)
+    return _report(
+        checks,
+        status,
+        error_code,
+        retry_after=(
+            retry_after
+            if error_code
+            in ("REMOTE_RATE_LIMITED", "REMOTE_TRANSIENT")
+            else None
+        ),
+    )
 
 
 def main(data_dir=DATA, client_factory=None):
