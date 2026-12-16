@@ -1,6 +1,7 @@
 import sqlite3
 import sys
 
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -54,6 +55,7 @@ def test_129_schema_initialization(store):
         "locations",
         "deletion_requests",
         "events",
+        "refresh_history",
     }
 
 
@@ -221,3 +223,116 @@ def test_140_deleted_content_reappears(store):
     assert event["event_type"] == (
         "DELETED_CONTENT_REAPPEARED"
     )
+
+
+def test_141_outer_transaction_single_commit(store):
+
+    with store.transaction():
+        observe(store)
+        observe(store, "AMAZON", "amazon-id-001")
+        assert store.db.in_transaction
+        refresh_id = store.record_refresh(
+            1, 2, "2026-12-16T10:00:00+00:00", {"note": "test"}
+        )
+        assert store.db.in_transaction
+
+    assert not store.db.in_transaction
+    assert store.stats()["contents"] == 1
+    assert store.stats()["locations"] == 2
+    assert store.db.execute(
+        "SELECT refresh_id, local_scan_id, amazon_publication_id "
+        "FROM refresh_history"
+    ).fetchone()[:] == (refresh_id, 1, 2)
+
+
+def test_142_outer_transaction_full_rollback(store):
+
+    with pytest.raises(RuntimeError):
+        with store.transaction():
+            observe(store)
+            store.record_refresh(
+                1, 2, "2026-12-16T10:00:00+00:00", {}
+            )
+            raise RuntimeError("interruption avant COMMIT")
+
+    assert store.stats()["contents"] == 0
+    assert store.stats()["locations"] == 0
+    assert store.stats()["events"] == 0
+    assert store.db.execute(
+        "SELECT COUNT(*) FROM refresh_history"
+    ).fetchone()[0] == 0
+
+
+def test_143_observe_without_transaction_keeps_committing(store):
+
+    observe(store)
+
+    # Compatibilite historique : chaque observation est validee.
+    reopened = sqlite3.connect(store.db.execute(
+        "PRAGMA database_list"
+    ).fetchone()[2])
+    assert reopened.execute(
+        "SELECT COUNT(*) FROM contents"
+    ).fetchone()[0] == 1
+    reopened.close()
+
+
+def test_144_additive_migration_from_legacy_schema(tmp_path):
+
+    db_path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(db_path)) as db:
+        db.executescript("""
+            CREATE TABLE contents (
+                content_id INTEGER PRIMARY KEY,
+                md5 TEXT NOT NULL, size INTEGER NOT NULL,
+                reference_filename TEXT, capture_date TEXT,
+                first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+                desired_state TEXT NOT NULL DEFAULT 'KEEP',
+                UNIQUE(md5, size)
+            );
+            CREATE TABLE locations (
+                location_id INTEGER PRIMARY KEY,
+                content_id INTEGER NOT NULL REFERENCES contents(content_id),
+                backend TEXT NOT NULL, locator TEXT NOT NULL,
+                observed_state TEXT NOT NULL DEFAULT 'PRESENT',
+                first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+                UNIQUE(content_id, backend, locator)
+            );
+            CREATE TABLE events (
+                event_id INTEGER PRIMARY KEY,
+                content_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                details_json TEXT NOT NULL
+            );
+            CREATE TABLE deletion_requests (
+                request_id INTEGER PRIMARY KEY,
+                content_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+                requested_at TEXT NOT NULL,
+                requested_by TEXT NOT NULL
+            );
+            PRAGMA user_version=1;
+        """)
+        db.execute(
+            "INSERT INTO contents (md5, size, first_seen, last_seen) "
+            "VALUES (?, ?, 'a', 'b')", (MD5, SIZE)
+        )
+        db.commit()
+
+    with HeritageStore(db_path) as store:
+        assert store.db.execute(
+            "PRAGMA user_version"
+        ).fetchone()[0] == 2
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM refresh_history"
+        ).fetchone()[0] == 0
+        # Contenu historique intacts, table additive creee.
+        assert store.stats()["contents"] == 1
+        store.record_refresh(1, 2, "2026-12-16T10:00:00+00:00", {})
+        store.db.commit()
+
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM refresh_history"
+        ).fetchone()[0] == 1

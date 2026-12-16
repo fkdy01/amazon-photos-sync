@@ -2,14 +2,31 @@ import json
 import re
 import sqlite3
 
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 
 
 class HeritageStore:
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
-    def __init__(self, db_path):
+    SUPPORTED_SCHEMA_VERSIONS = (0, 1, 2)
+
+    REFRESH_HISTORY_DDL = """
+            CREATE TABLE IF NOT EXISTS refresh_history (
+                refresh_id INTEGER PRIMARY KEY,
+
+                local_scan_id INTEGER NOT NULL,
+
+                amazon_publication_id INTEGER NOT NULL,
+
+                finished_at TEXT NOT NULL,
+
+                stats_json TEXT NOT NULL
+            );
+    """
+
+    def __init__(self, db_path, migrate=True):
 
         self.db = sqlite3.connect(db_path, uri=True)
         self.db.row_factory = sqlite3.Row
@@ -22,13 +39,14 @@ class HeritageStore:
             "PRAGMA user_version"
         ).fetchone()[0]
 
-        if version not in (0, self.SCHEMA_VERSION):
+        if version not in self.SUPPORTED_SCHEMA_VERSIONS:
             self.db.close()
             raise RuntimeError(
                 f"Unsupported schema version: {version}"
             )
 
-        self.create_schema()
+        if migrate:
+            self.create_schema()
 
     @staticmethod
     def now():
@@ -132,6 +150,7 @@ class HeritageStore:
 
             CREATE INDEX IF NOT EXISTS idx_events_content
             ON events(content_id, occurred_at);
+            """ + self.REFRESH_HISTORY_DDL + """
 
             CREATE TRIGGER IF NOT EXISTS protect_contents
             BEFORE DELETE ON contents
@@ -160,8 +179,38 @@ class HeritageStore:
                 );
             END;
 
-            PRAGMA user_version=1;
+            PRAGMA user_version=2;
         """)
+
+    def migrate_refresh_history(self):
+        """Migration additive V1 -> V2 de refresh_history.
+
+        A executer dans une transaction externe : CREATE TABLE et
+        PRAGMA user_version sont transactionnels en SQLite et annules
+        par ROLLBACK, sans executescript ni COMMIT implicite.
+        """
+
+        self.db.execute(self.REFRESH_HISTORY_DDL)
+        self.db.execute("PRAGMA user_version=2")
+
+    @contextmanager
+    def transaction(self):
+        """Transaction externe unique : BEGIN IMMEDIATE, aucun
+        COMMIT intermediaire, ROLLBACK complet en cas d'erreur.
+
+        Les observations effectuees dans ce contexte sont validees
+        par un seul COMMIT a la sortie reussie.
+        """
+
+        self.db.execute("BEGIN IMMEDIATE")
+
+        try:
+            yield self
+        except BaseException:
+            self.db.rollback()
+            raise
+        else:
+            self.db.commit()
 
     def record_event(
         self,
@@ -187,6 +236,36 @@ class HeritageStore:
                 ensure_ascii=False
             ),
         ))
+
+    def record_refresh(
+        self,
+        local_scan_id,
+        amazon_publication_id,
+        finished_at,
+        stats,
+    ):
+        """Preuve additive d'une publication patrimoniale.
+
+        Doit etre appelee dans la transaction de publication ;
+        un arret avant COMMIT ne laisse aucune ligne publiee.
+        """
+
+        cursor = self.db.execute("""
+            INSERT INTO refresh_history (
+                local_scan_id,
+                amazon_publication_id,
+                finished_at,
+                stats_json
+            )
+            VALUES (?, ?, ?, ?)
+        """, (
+            local_scan_id,
+            amazon_publication_id,
+            finished_at,
+            json.dumps(stats, ensure_ascii=False),
+        ))
+
+        return cursor.lastrowid
 
     def observe(
         self,
@@ -214,7 +293,15 @@ class HeritageStore:
 
         now = self.now()
 
-        with self.db:
+        # Dans une transaction externe (HeritageStore.transaction),
+        # aucune validation intermediaire n'est emise.
+        scope = (
+            nullcontext()
+            if self.db.in_transaction
+            else self.db
+        )
+
+        with scope:
 
             existing = self.db.execute("""
                 SELECT content_id, desired_state
@@ -355,6 +442,9 @@ class HeritageStore:
 
     def close(self):
         self.db.close()
+
+    def commit(self):
+        self.db.commit()
 
     def __enter__(self):
         return self
