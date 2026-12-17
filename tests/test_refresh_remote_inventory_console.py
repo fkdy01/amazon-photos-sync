@@ -207,7 +207,13 @@ def test_236_qualification_without_additions(tmp_path, monkeypatch, capsys):
 
     client = ConsoleClient()
     write_anchor(tmp_path)
-    build_reference(tmp_path, client, drop_last=False)
+    reference = build_reference(tmp_path, client, drop_last=False)
+
+    with closing(sqlite3.connect(reference)) as db:
+
+        assets_before = db.execute(
+            "SELECT * FROM assets ORDER BY amazon_id"
+        ).fetchall()
 
     code = run_console(monkeypatch, tmp_path, client)
     report = json.loads(capsys.readouterr().out)
@@ -215,38 +221,48 @@ def test_236_qualification_without_additions(tmp_path, monkeypatch, capsys):
     assert code == 0
     assert report["status"] == "OK"
     assert report["outcome"] == "NO_CHANGE"
-    assert report["published"] is False
+    assert report["qualified"] is True
+    # D36 : NO_CHANGE execute porte desormais une publication
+    # persistante ; published/publication_id/published_at sont
+    # renseignes, contrairement a l'ancien contrat.
+    assert report["published"] is True
     assert report["added"] == 0
     assert report["removed"] == 0
     assert report["modified"] == 0
     assert report["reference_count"] == 10
     assert report["observed_count"] == 10
-    assert report["publication_id"] is None
-    assert report["published_at"] is None
+    assert type(report["publication_id"]) is int
+    assert report["publication_id"] > 0
+    assert isinstance(report["published_at"], str)
+    assert isinstance(report["qualified_at"], str)
     assert report["error_code"] is None
     assert report["retry_after_seconds"] is None
 
-    with closing(sqlite3.connect(tmp_path / "amazon.db")) as db:
+    with closing(sqlite3.connect(reference)) as db:
 
-        tables = {
-            row[0]
-            for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
+        assets_after = db.execute(
+            "SELECT * FROM assets ORDER BY amazon_id"
+        ).fetchall()
 
         state = db.execute(
             "SELECT next_offset, expected_count "
             "FROM scan_state WHERE id=1"
         ).fetchone()
 
-        assets = db.execute(
-            "SELECT COUNT(*) FROM assets"
-        ).fetchone()[0]
+        publications = db.execute("""
+            SELECT publication_id, previous_count, new_count,
+                   observed_count, published_at
+            FROM publication_history
+        """).fetchall()
 
-    assert "publication_history" not in tables
+    # Assets integralement identiques avant/apres publication.
+    assert assets_after == assets_before
     assert state == (10, 10)
-    assert assets == 10
+    assert len(publications) == 1
+    assert publications[0][0] == report["publication_id"]
+    assert publications[0][1:4] == (10, 10, 10)
+    assert publications[0][4] == report["published_at"]
+    assert list((tmp_path / "backups").glob("*.db"))
 
 
 def test_237_removal_refused(tmp_path, monkeypatch, capsys):
@@ -949,6 +965,15 @@ TERMINAL_REJECTION_CASES = [
         {}, {"published_at": "2026-12-16T00:00:01"},
         "ENGINE_RESULT_UNKNOWN",
     ),
+    (
+        # Ancien contrat D36 : NO_CHANGE sans publication,
+        # desormais non probant.
+        "no_change_old_contract_unpublished",
+        {}, {"published": False, "added": 0,
+             "reference_count": 10, "unchanged": 10,
+             "publication_id": None, "published_at": None},
+        "ENGINE_RESULT_UNKNOWN",
+    ),
 ]
 
 
@@ -1008,6 +1033,30 @@ def test_250_terminal_result_rejections(
     assert report["error_code"] == expected_error
     assert report["published"] is None
     assert report["retry_after_seconds"] is None
+
+
+def test_260_no_change_terminal_contract(capsys):
+
+    result = terminal_refresh(
+        {},
+        {"published": True, "added": 0,
+         "reference_count": 10, "unchanged": 10,
+         "publication_id": 8,
+         "published_at": "2026-12-16T00:00:01+00:00"},
+    )(None)
+
+    report = console._success_report(result)
+
+    assert console._terminal_inconsistency(report) is None
+
+    console._write_report(report)
+    document = json.loads(capsys.readouterr().out)
+
+    assert document["status"] == "OK"
+    assert document["outcome"] == "NO_CHANGE"
+    assert document["published"] is True
+    assert document["publication_id"] == 8
+    assert document["error_code"] is None
 
 
 def full_terminal_report():

@@ -103,7 +103,7 @@ if __name__ == "__main__":
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     parser.add_argument("--staging", type=Path, default=DATA / f"amazon-refresh-{stamp}.db")
     parser.add_argument("--headed", action="store_true")
-    parser.add_argument("--execute", action="store_true", help="Publish qualified additions locally")
+    parser.add_argument("--execute", action="store_true", help="Publish qualified inventory locally (NO_CHANGE included)")
     args = parser.parse_args()
     try:
         refresh(args.staging, args.headed, args.execute)

@@ -11,11 +11,13 @@ from amazon_sync.inventory_qualification import qualify, fingerprint
 from amazon_sync.inventory_manager import InventoryManager
 from amazon_sync.account_identity import enroll_anchor
 from amazon_sync.qualification_history import qualification_attempt
-from amazon_sync.qualified_publisher import QualifiedInventoryPublisher
+from amazon_sync.qualified_publisher import (
+    QualifiedInventoryPublisher,
+    inventory_rows,
+)
 
 
-@pytest.fixture
-def env(tmp_path):
+def build_env(tmp_path, drop_last=True):
 
     ref = tmp_path / "amazon.db"
     stage = tmp_path / "staging.db"
@@ -46,10 +48,11 @@ def env(tmp_path):
 
             with db:
 
-                db.execute("""
-                    DELETE FROM assets
-                    WHERE amazon_id='id-10'
-                """)
+                if drop_last:
+                    db.execute("""
+                        DELETE FROM assets
+                        WHERE amazon_id='id-10'
+                    """)
 
                 db.execute("""
                     CREATE TABLE scan_state (
@@ -62,10 +65,11 @@ def env(tmp_path):
                     )
                 """)
 
+                kept = 9 if drop_last else 10
                 db.execute("""
                     INSERT INTO scan_state
-                    VALUES (1,9,9,NULL,NULL,1)
-                """)
+                    VALUES (1,?,?,NULL,NULL,1)
+                """, (kept, kept))
 
     publisher = QualifiedInventoryPublisher(
         ref, stage, tmp_path / "backups"
@@ -83,6 +87,39 @@ def env(tmp_path):
         )
 
     return publisher, client, anchor, history
+
+
+@pytest.fixture
+def env(tmp_path):
+
+    return build_env(tmp_path)
+
+
+@pytest.fixture
+def no_change_env(tmp_path):
+
+    """Reference identique au staging : inventaire NO_CHANGE."""
+
+    return build_env(tmp_path, drop_last=False)
+
+
+def tables(path):
+
+    with closing(sqlite3.connect(path)) as db:
+
+        return {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+
+
+def rows(path):
+
+    with closing(sqlite3.connect(path)) as db:
+
+        return inventory_rows(db)
 
 
 def make_evidence(env):
@@ -245,3 +282,104 @@ def test_234_rollback(env, monkeypatch):
         publish(env, evidence, execute=True)
 
     assert count(publisher.reference) == 9
+
+
+def test_256_dry_run_no_change(no_change_env):
+
+    publisher, *_ = no_change_env
+
+    result = publish(no_change_env, make_evidence(no_change_env))
+
+    assert result["added"] == 0
+    assert not result["published"]
+    assert "publication_id" not in result
+    assert count(publisher.reference) == 10
+    assert not publisher.backup_dir.exists()
+    assert "publication_history" not in tables(
+        publisher.reference
+    )
+
+
+def test_257_execute_no_change_publishes(no_change_env):
+
+    publisher, *_ = no_change_env
+    before = rows(publisher.reference)
+
+    result = publish(
+        no_change_env, make_evidence(no_change_env), execute=True
+    )
+
+    assert result["published"]
+    assert result["added"] == 0
+    assert result["publication_id"] > 0
+    assert result["published_at"]
+    assert not result["qualified_for_absence"]
+
+    # Assets integralement identiques, aucune ligne ajoutee.
+    assert rows(publisher.reference) == before
+    assert count(publisher.reference) == 10
+    assert count(result["backup"]) == 10
+
+    with closing(sqlite3.connect(
+        publisher.reference
+    )) as db:
+
+        state = db.execute("""
+            SELECT next_offset, expected_count, completed
+            FROM scan_state WHERE id=1
+        """).fetchone()
+
+        publication = db.execute("""
+            SELECT kind, previous_count, new_count,
+                   observed_count, qualified_for_absence,
+                   published_at
+            FROM publication_history
+        """).fetchone()
+
+    assert state[:2] == (10, 10)
+    assert state[2] == 1
+    assert publication[0] == "FULL"
+    assert publication[1:4] == (10, 10, 10)
+    assert publication[4] == 0
+    assert publication[5] == result["published_at"]
+
+
+def test_258_no_change_transaction_failure(no_change_env, monkeypatch):
+
+    publisher, *_ = no_change_env
+
+    import amazon_sync.qualified_publisher as module
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("Simulated failure")
+
+    monkeypatch.setattr(module, "record_publication", fail)
+
+    with pytest.raises(sqlite3.OperationalError):
+        publish(
+            no_change_env, make_evidence(no_change_env), execute=True
+        )
+
+    assert count(publisher.reference) == 10
+    assert "publication_history" not in tables(
+        publisher.reference
+    )
+
+
+def test_259_publication_evidence_expired(env, monkeypatch):
+
+    publisher, *_ = env
+
+    import amazon_sync.qualified_publisher as module
+
+    monkeypatch.setattr(module, "MAX_EVIDENCE_AGE", -1)
+
+    with pytest.raises(
+        ProtocolError, match="Publication evidence expired"
+    ):
+        publish(env, make_evidence(env), execute=True)
+
+    assert count(publisher.reference) == 9
+    assert "publication_history" not in tables(
+        publisher.reference
+    )

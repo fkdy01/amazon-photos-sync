@@ -126,7 +126,11 @@ class QualifiedInventoryPublisher(InventoryPublisher):
                     "backup": None,
                 }
 
-                if not execute or not added:
+                # Simulation : retour sans publication. Mode
+                # effectif : la transaction se poursuit meme sans
+                # ajout (D36), afin de publier un inventaire
+                # qualifie NO_CHANGE.
+                if not execute:
                     return report
 
                 backup = self.backup()

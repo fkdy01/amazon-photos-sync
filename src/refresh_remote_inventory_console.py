@@ -17,6 +17,14 @@ ENGINE_RESULT_UNKNOWN est retourne sans prétendre qu'aucune
 publication n'a eu lieu. Le timeout global de 3 600 s releve de la
 console adaptatrice, pas de ce CLI. Les protections metier du moteur
 historique (ancre, qualification, publieur) sont inchangees.
+
+D36 : le schema terminal est inchangé, mais le contrat NO_CHANGE
+evolue semantiquement. En mode effectif, un inventaire qualifié
+sans changement (added=removed=modified=0) est désormais publié :
+status=OK, outcome=NO_CHANGE, published=true, publication_id entier
+strictement positif et published_at renseigné. Un document NO_CHANGE
+published=false (ancien contrat) desormais non probant : il est
+rejete en ENGINE_RESULT_UNKNOWN.
 """
 
 import io
@@ -324,10 +332,10 @@ def _success_report(result):
     reference_count = report["reference_count"]
     unchanged = report["unchanged"]
 
-    if published is True:
-        status, outcome = "OK", "PUBLISHED"
-    elif added == 0:
+    if added == 0:
         status, outcome = "OK", "NO_CHANGE"
+    elif published is True:
+        status, outcome = "OK", "PUBLISHED"
     else:
         status, outcome = "FAIL", None
 
@@ -383,7 +391,10 @@ def _terminal_inconsistency(report):
 
     Renvoie ENGINE_RESULT_UNKNOWN si le document produit est
     incoherent, sinon None. Regles specifiques aux issues PUBLISHED
-    et NO_CHANGE, sans framework de validation generique.
+    et NO_CHANGE, sans framework de validation generique. Depuis
+    D36, un NO_CHANGE probant porte une publication persistante
+    (published=true, publication_id > 0, published_at renseigné) ;
+    l'ancien contrat NO_CHANGE non publie est desormais refuse.
     """
 
     if type(report["published"]) is not bool:
@@ -427,16 +438,17 @@ def _terminal_inconsistency(report):
     if outcome == "NO_CHANGE":
         coherent = (
             report["qualified"] is True
-            and report["published"] is False
+            and report["published"] is True
             and report["added"] == 0
             and report["removed"] == 0
             and report["modified"] == 0
             and type(report["reference_count"]) is int
             and type(report["observed_count"]) is int
             and report["reference_count"] == report["observed_count"]
-            and report["publication_id"] is None
-            and report["published_at"] is None
+            and type(report["publication_id"]) is int
+            and report["publication_id"] > 0
             and _valid_timestamp(report["qualified_at"])
+            and _valid_timestamp(report["published_at"])
             and report["qualified_for_absence"] is False
         )
         return None if coherent else "ENGINE_RESULT_UNKNOWN"
