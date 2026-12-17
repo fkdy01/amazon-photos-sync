@@ -1,13 +1,12 @@
-import csv
 import json
 import os
 import sqlite3
 
 from pathlib import Path
-from collections import Counter
 from contextlib import closing, ExitStack
 
 from amazon_sync.download_manager import execution_lock
+from amazon_sync.plan_generator import build_plan, render_csv
 
 
 os.umask(0o077)
@@ -137,110 +136,27 @@ def plan():
             """):
                 pilot[key(row)] = row
 
-        keys = (
-            set(local)
-            | set(remote)
-            | {
-                k for k, row in history.items()
-                if is_photo(row["reference_filename"])
-                and k not in local_other
-                and k not in remote_other
-            }
+        result = build_plan(
+            local,
+            remote,
+            history,
+            local_other,
+            remote_other,
+            pilot_uploads=pilot,
+            is_photo=is_photo,
+            # Comportement historique preserve a l'identique.
+            review_invalid_content=False,
         )
 
-        counts = Counter()
-        volumes = Counter()
+        counts = result["counts"]
+        volumes = result["volumes"]
 
         output = DATA / "sync-plan.csv"
 
         with output.open(
             "w", newline="", encoding="utf-8"
         ) as f:
-
-            writer = csv.writer(f, delimiter=";")
-
-            writer.writerow([
-                "action", "md5", "size",
-                "filename", "capture_date",
-                "local_path", "amazon_id",
-            ])
-
-            for k in sorted(keys):
-
-                l = local.get(k)
-                r = remote.get(k)
-                h = history.get(k)
-                p = pilot.get(k)
-
-                if h and (
-                    h["desired_state"] == "DELETE"
-                    or h["pending_deletion"]
-                ):
-                    action = "REVIEW_DELETION"
-
-                elif l and r:
-                    action = "COMMON"
-
-                elif p and p["status"] in (
-                    "DONE", "ALREADY_PRESENT"
-                ):
-                    action = "REINDEX_UPLOAD_PILOT"
-
-                elif p:
-                    action = "REVIEW_UPLOAD_PILOT"
-
-                elif (
-                    k in local_other
-                    or k in remote_other
-                ):
-                    action = "REVIEW_FORMAT"
-
-                elif not l and not r:
-                    action = "REVIEW_MISSING_BOTH"
-
-                elif l:
-                    action = (
-                        "REVIEW_MISSING_AMAZON"
-                        if h and h["known_amazon"]
-                        else "UPLOAD"
-                    )
-
-                else:
-                    action = (
-                        "REVIEW_MISSING_LOCAL"
-                        if h and h["known_local"]
-                        else "DOWNLOAD"
-                    )
-
-                counts[action] += 1
-                volumes[action] += k[1]
-
-                if action == "COMMON":
-                    continue
-
-                source = l or r
-
-                name = (
-                    source["filename"] if source
-                    else h["reference_filename"]
-                )
-
-                captured = (
-                    source["capture_date"] if source
-                    else h["capture_date"]
-                )
-
-                writer.writerow([
-                    action,
-                    k[0],
-                    k[1],
-                    name,
-                    captured,
-                    l["path"] if l else "",
-                    r["amazon_id"] if r else (
-                        p["amazon_id"] if p else ""
-                    ),
-                ])
+            f.write(render_csv(result["entries"]))
 
         print("=== PLAN DE SYNCHRONISATION ===")
         print("Photos uniques Ubuntu :", len(local))
@@ -255,7 +171,7 @@ def plan():
             )
 
         print()
-        print("Total patrimoine :", len(keys))
+        print("Total patrimoine :", result["total"])
         print("Plan :", output)
         print("SIMULATION : aucun transfert")
         print("Aucune base modifiee")
