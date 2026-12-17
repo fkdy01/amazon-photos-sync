@@ -93,6 +93,7 @@ def refresh(staging, headed=False, execute=False, *, on_event=None,
     print("REMOTE_REFRESH_OK" if execute else "REMOTE_REFRESH_DRY_RUN_OK", flush=True)
     emit("publication", "ok",
          added=report["added"],
+         removed=report["removed"],
          published=report["published"],
          published_at=report.get("published_at"))
     return {"evidence": evidence, "report": report}

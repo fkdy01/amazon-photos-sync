@@ -265,7 +265,13 @@ def test_236_qualification_without_additions(tmp_path, monkeypatch, capsys):
     assert list((tmp_path / "backups").glob("*.db"))
 
 
-def test_237_removal_refused(tmp_path, monkeypatch, capsys):
+def test_237_qualified_removal_published(
+    tmp_path, monkeypatch, capsys
+):
+
+    """Disparition qualifiee : la ligne d'inventaire id-11 est
+    retiree, la preuve persistante est enregistree, le contrat
+    terminal reste strict."""
 
     client = ConsoleClient()
     write_anchor(tmp_path)
@@ -283,18 +289,18 @@ def test_237_removal_refused(tmp_path, monkeypatch, capsys):
     code = run_console(monkeypatch, tmp_path, client)
     report = json.loads(capsys.readouterr().out)
 
-    assert code == 1
-    assert report["status"] == "FAIL"
-    assert report["outcome"] is None
-    assert report["error_code"] == "INVENTORY_INCONSISTENT"
+    assert code == 0
+    assert report["status"] == "OK"
+    assert report["outcome"] == "PUBLISHED"
     assert report["identity_verified"] is True
     assert report["qualified"] is True
-    assert report["published"] is False
+    assert report["published"] is True
+    assert report["qualified_for_absence"] is False
     assert report["reference_count"] == 11
     assert report["observed_count"] == 10
-    assert report["added"] is None
-    assert report["removed"] is None
-    assert report["modified"] is None
+    assert report["added"] == 0
+    assert report["removed"] == 1
+    assert report["modified"] == 0
     assert report["retry_after_seconds"] is None
 
     with closing(sqlite3.connect(reference)) as db:
@@ -307,8 +313,18 @@ def test_237_removal_refused(tmp_path, monkeypatch, capsys):
             "SELECT 1 FROM assets WHERE amazon_id='id-11'"
         ).fetchone()
 
-    assert assets == 11
-    assert present is not None
+        proof = db.execute("""
+            SELECT publication_id, amazon_id, md5, size,
+                   reason, qualified_at, evidence_id
+            FROM absence_evidence
+        """).fetchall()
+
+    assert assets == 10
+    assert present is None
+    assert len(proof) == 1
+    assert proof[0][0] == report["publication_id"]
+    assert proof[0][1] == "id-11"
+    assert proof[0][4] == "DISAPPEARED_FROM_QUALIFIED_INVENTORY"
 
 
 def test_238_modification_refused(tmp_path, monkeypatch, capsys):
@@ -642,7 +658,8 @@ def test_243_json_contract_and_progression(tmp_path, monkeypatch, capsys):
 
     allowed = {
         "phase", "status", "observed", "reference",
-        "qualified_at", "added", "published", "published_at",
+        "qualified_at", "added", "removed", "published",
+        "published_at",
     }
 
     for event in events:
@@ -974,6 +991,24 @@ TERMINAL_REJECTION_CASES = [
              "publication_id": None, "published_at": None},
         "ENGINE_RESULT_UNKNOWN",
     ),
+    (
+        # Disparitions qualifiees : PUBLISHED coherent avec
+        # observed = reference + added - removed.
+        "published_with_removals",
+        {"staging_assets": 9},
+        {"added": 0, "removed": 1, "reference_count": 10,
+         "unchanged": 9},
+        None,
+    ),
+    (
+        # Compteurs incoherents sur une publication avec
+        # retraits : refus strict.
+        "published_removal_incoherent_counts",
+        {"staging_assets": 10},
+        {"added": 0, "removed": 1, "reference_count": 10,
+         "unchanged": 9},
+        "ENGINE_RESULT_UNKNOWN",
+    ),
 ]
 
 
@@ -1081,6 +1116,20 @@ def full_terminal_report():
         "error_code": None,
         "retry_after_seconds": None,
     }
+
+
+def test_261_removed_never_exceeds_reference_count():
+    """Le compteur de retrait ne peut jamais depasser le nombre
+    d'objets de reference dans le contrat terminal."""
+
+    assert console._terminal_inconsistency(full_terminal_report()) is None
+
+    exceeding = full_terminal_report()
+    exceeding["removed"] = 10
+    assert (
+        console._terminal_inconsistency(exceeding)
+        == "ENGINE_RESULT_UNKNOWN"
+    )
 
 
 @pytest.mark.parametrize("corruption", ["oversized", "not_strict"])

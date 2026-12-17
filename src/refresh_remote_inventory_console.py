@@ -25,6 +25,19 @@ status=OK, outcome=NO_CHANGE, published=true, publication_id entier
 strictement positif et published_at renseigné. Un document NO_CHANGE
 published=false (ancien contrat) desormais non probant : il est
 rejete en ENGINE_RESULT_UNKNOWN.
+
+L6-05-P02-M01 : PUBLISHED couvre desormais les publications avec
+ajouts et/ou retraits (added>0 ou removed>0). Les retraits sont
+exclusivement des lignes d'inventaire d'objets Amazon confirmes
+disparus par l'inventaire qualifie ; aucune photo Amazon n'est
+supprimee. NO_CHANGE reste reserve a added=removed=modified=0.
+Compteurs : observed_count = reference_count + added - removed.
+La console adaptatrice devra ulterieurement adapter ses
+validateurs terminaux, ses evenements de progression, ses
+empreintes et ses affichages a ce contrat ; ce CLI ne les
+modifie pas. La publication d'un inventaire ne constitue jamais
+une decision utilisateur ni une autorisation de suppression
+physique.
 """
 
 import io
@@ -149,7 +162,6 @@ INCONSISTENT_MESSAGES = frozenset({
     "Staging expired",
     "Invalid evidence timestamp",
     "Database integrity failure",
-    "Removed assets forbidden",
     "Changed assets forbidden",
     "Final inventory mismatch",
     "Backup digest mismatch",
@@ -329,18 +341,23 @@ def _success_report(result):
     report = result["report"]
     published = report["published"]
     added = report["added"]
+    removed = report["removed"]
     reference_count = report["reference_count"]
     unchanged = report["unchanged"]
 
-    if added == 0:
+    if added == 0 and removed == 0:
         status, outcome = "OK", "NO_CHANGE"
     elif published is True:
         status, outcome = "OK", "PUBLISHED"
     else:
         status, outcome = "FAIL", None
 
-    if _strict_count(reference_count) and _strict_count(unchanged):
-        modified = reference_count - unchanged
+    if (
+        _strict_count(reference_count)
+        and _strict_count(unchanged)
+        and _strict_count(removed)
+    ):
+        modified = reference_count - unchanged - removed
     else:
         modified = None
 
@@ -410,6 +427,11 @@ def _terminal_inconsistency(report):
         if not _strict_count(report[name]):
             return "ENGINE_RESULT_UNKNOWN"
 
+    # Un retrait ne peut jamais depasser le nombre d'objets de
+    # reference : au-dela, le resultat est contradictoire.
+    if report["removed"] > report["reference_count"]:
+        return "ENGINE_RESULT_UNKNOWN"
+
     if report["qualified_for_absence"] is True:
         return "ENGINE_RESULT_UNKNOWN"
 
@@ -419,13 +441,13 @@ def _terminal_inconsistency(report):
         coherent = (
             report["qualified"] is True
             and report["published"] is True
-            and type(report["added"]) is int
-            and report["added"] > 0
-            and report["removed"] == 0
+            and type(report["added"]) is int and report["added"] >= 0
+            and (report["added"] > 0 or report["removed"] > 0)
             and report["modified"] == 0
             and type(report["reference_count"]) is int
             and type(report["observed_count"]) is int
             and report["reference_count"] + report["added"]
+            - report["removed"]
             == report["observed_count"]
             and type(report["publication_id"]) is int
             and report["publication_id"] > 0

@@ -56,6 +56,29 @@ def inventory_rows(db):
     }
 
 
+# Preuve persistante et transactionnelle des disparitions
+# qualifiees. La table est conservee : aucune publication
+# ulterieure, y compris NO_CHANGE, ne la purge. La presence
+# d'une ligne ici n'autorise aucune suppression de photo
+# Amazon : seule la ligne d'inventaire est retiree.
+
+ABSENCE_REASON = "DISAPPEARED_FROM_QUALIFIED_INVENTORY"
+
+ABSENCE_DDL = """
+CREATE TABLE IF NOT EXISTS absence_evidence (
+    absence_id INTEGER PRIMARY KEY,
+    publication_id INTEGER NOT NULL,
+    amazon_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    md5 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    qualified_at TEXT NOT NULL,
+    evidence_id TEXT NOT NULL
+)
+"""
+
+
 class QualifiedInventoryPublisher(InventoryPublisher):
 
     def publish(
@@ -100,16 +123,16 @@ class QualifiedInventoryPublisher(InventoryPublisher):
                 old = inventory_rows(reference)
                 new = inventory_rows(staging)
 
+                common = old.keys() & new.keys()
                 added = new.keys() - old.keys()
                 removed = old.keys() - new.keys()
 
+                # Seules les disparitions qualifiees (staging
+                # integralement revalide contre le compte) sont
+                # autorisees ; toute modification d'un objet
+                # existant reste refusee.
                 require(
-                    not removed,
-                    "Removed assets forbidden",
-                )
-
-                require(
-                    all(old[aid] == new[aid] for aid in old),
+                    all(old[aid] == new[aid] for aid in common),
                     "Changed assets forbidden",
                 )
 
@@ -117,8 +140,8 @@ class QualifiedInventoryPublisher(InventoryPublisher):
                     "reference_count": len(old),
                     "staging_count": len(new),
                     "added": len(added),
-                    "removed": 0,
-                    "unchanged": len(old),
+                    "removed": len(removed),
+                    "unchanged": len(common),
                     "evidence_id": evidence["evidence_id"],
                     "attempt_id": evidence["attempt_id"],
                     "published": False,
@@ -145,8 +168,10 @@ class QualifiedInventoryPublisher(InventoryPublisher):
 
                 report["backup"] = str(backup)
 
-                # Insertion des nouveaux objets uniquement.
-                # Aucun DELETE, aucun UPDATE des assets existants.
+                # Insertion des nouveaux objets, puis retrait des
+                # lignes d'inventaire disparues. Aucun UPDATE des
+                # assets existants, aucune suppression de photo
+                # Amazon.
 
                 reference.executemany(
                     f"""
@@ -161,6 +186,12 @@ class QualifiedInventoryPublisher(InventoryPublisher):
                         if row[0] in added
                     ),
                 )
+
+                if removed:
+                    reference.executemany(
+                        "DELETE FROM assets WHERE amazon_id=?",
+                        ((aid,) for aid in sorted(removed)),
+                    )
 
                 require(
                     inventory_rows(reference) == new,
@@ -219,6 +250,29 @@ class QualifiedInventoryPublisher(InventoryPublisher):
                     observed_count=state[2],
                     report=report | {"published": True},
                 )
+
+                if removed:
+                    reference.execute(ABSENCE_DDL)
+                    reference.executemany("""
+                        INSERT INTO absence_evidence (
+                            publication_id, amazon_id, filename,
+                            md5, size, reason, qualified_at,
+                            evidence_id
+                        )
+                        VALUES (?,?,?,?,?,?,?,?)
+                    """, (
+                        (
+                            publication_id,
+                            aid,
+                            old[aid][0],
+                            old[aid][1],
+                            old[aid][2],
+                            ABSENCE_REASON,
+                            evidence["finished_at"],
+                            evidence["evidence_id"],
+                        )
+                        for aid in sorted(removed)
+                    ))
 
                 published_at = reference.execute(
                     "SELECT published_at FROM publication_history "

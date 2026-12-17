@@ -15,7 +15,67 @@ cette sauvegarde (cleanup=False), qualification stricte, puis
 publication dans la reference via une transaction SQLite unique
 (BEGIN IMMEDIATE) protegee par un digest de reference. Aucun retry
 automatique, aucune restauration automatique, aucune suppression
-d'asset. Publication incertaine : ENGINE_RESULT_UNKNOWN, published=null.
+physique. Publication incertaine : ENGINE_RESULT_UNKNOWN,
+published=null.
+
+L6-05-P02-M01 : un scan integralement qualifie (montage verifie,
+perimetre stable, zero erreur, scan complet) autorise la
+publication des disparitions locales : retrait transactionnel des
+lignes d'inventaire dont le chemin n'est plus retrouve, avec preuve
+persistante (absence_history) distinguishant contenu disparu
+(PATH_ABSENT_CONTENT_GONE) et deplacement eventuel
+(PATH_ABSENT_CONTENT_STILL_PRESENT). Un disque demonte, un
+repertoire inaccessible ou un scan incomplet ne produisent jamais
+de disparition qualifiee. Aucune suppression de fichier physique ;
+qualified_for_absence ne reste pas une autorisation de suppression.
+Compteurs : observed_count = reference_count + added - removed.
+
+L6-05-P02-M01-V2 :
+- statistiques : les statistiques persistantes (scan_history) et
+  terminales decrivent l'inventaire effectivement publie. Le
+  compteur brut des lignes non observees est conserve pour audit
+  (raw_unseen_assets) et les disparitions qualifiees sont exposees
+  separement (qualified_removals, qualified_replacements) ;
+  unseen_assets residuel n'est ramene a zero que lorsqu'il est
+  demonstrate que toutes les lignes non observees ont ete traitees
+  et qualifiees, jamais artificiellement.
+- remplacement au meme chemin : lorsque MD5 ou taille change a
+  chemin constant, une preuve CONTENT_REPLACED_GONE ou
+  CONTENT_REPLACED_STILL_PRESENT est enregistree dans
+  absence_history dans la meme transaction que la publication ;
+  un changement de seules metadonnees ne produit aucune preuve.
+  removed ne compte que les retraits de lignes d'inventaire.
+- perimetre et support : preuve persistante (table scope_evidence)
+  liee a la generation locale : racine, repertoire, extensions et
+  identite fiable du volume (UUID du systeme de fichiers). Une base
+  historique
+  sans preuve n'autorise la qualification des disparitions que si
+  une actualisation complete sans disparition l'etablit
+  prealablement ; sinon refus (reprise : lancer d'abord une
+  actualisation sans disparition). Le perimetre est verifie
+  aussi pour les anciens chemins non observes. Disque, perimetre
+  et observations d'absence sont recontroles avant COMMIT.
+
+L6-05-P02-M01-V3 :
+- identite du support : seul l'UUID du systeme de fichiers est une
+  identite persistante fiable entre redemarrages. En son absence,
+  aucune disparition ni remplacement n'est qualifie ; une
+  actualisation sans disparition peut rester autorisee sous les
+  protections existantes, avec un repli st_dev plus inode enregistre
+  uniquement comme trace d'audit, jamais comme autorisation
+  ulterieure.
+- recontrôle final avant COMMIT : identite du volume, relecture de
+  la configuration du perimetre et comparaison de sa signature avec
+  celle du scan (extensions photo et video distinguees), chemins
+  disparus et absence d'ambiguite sur leurs repertoires parents,
+  empreintes physiques des contenus remplaces. Toute divergence
+  entraine un rollback.
+
+La publication d'un inventaire n'est jamais une decision
+utilisateur ni une autorisation de suppression physique. La
+console adaptatrice devra ulterieurement adapter ses validateurs
+terminaux, ses evenements de progression, ses empreintes et ses
+affichages a ce contrat ; ce CLI ne les modifie pas.
 """
 
 import hashlib
@@ -23,6 +83,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import sys
 from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
@@ -79,6 +140,139 @@ WHERE path=?
 """
 
 
+# Preuve persistante et transactionnelle des disparitions
+# qualifiees ; conservee par les publications ulterieures.
+# V2 : ajoute les raisons de remplacement de contenu au meme
+# chemin (l'ancienne identite de contenu disparait).
+
+ABSENCE_DDL = """
+CREATE TABLE IF NOT EXISTS absence_history (
+    absence_id INTEGER PRIMARY KEY,
+    scan_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    md5 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN (
+        'PATH_ABSENT_CONTENT_GONE',
+        'PATH_ABSENT_CONTENT_STILL_PRESENT',
+        'CONTENT_REPLACED_GONE',
+        'CONTENT_REPLACED_STILL_PRESENT'
+    )),
+    qualified_at TEXT NOT NULL,
+    scan_started_at TEXT NOT NULL
+)
+"""
+
+# Preuve persistante du perimetre inventorie et de l'identite du
+# support, liee a la generation locale qui l'etablit.
+
+SCOPE_DDL = """
+CREATE TABLE IF NOT EXISTS scope_evidence (
+    evidence_id INTEGER PRIMARY KEY,
+    root TEXT NOT NULL,
+    directories TEXT NOT NULL,
+    extensions TEXT NOT NULL,
+    volume_id TEXT NOT NULL,
+    established_at TEXT NOT NULL,
+    scan_started_at TEXT NOT NULL
+)
+"""
+
+
+def _ensure_absence_table(db):
+    """Cree absence_history ou migre une table legacy (V1) vers
+    les raisons V2, en preservant les preuves existantes, dans la
+    transaction courante."""
+    db.execute(ABSENCE_DDL)
+    sql = db.execute(
+        "SELECT sql FROM sqlite_master"
+        " WHERE type='table' AND name='absence_history'"
+    ).fetchone()[0]
+    if "CONTENT_REPLACED" in sql:
+        return
+    db.execute(
+        "ALTER TABLE absence_history RENAME TO absence_history_legacy"
+    )
+    db.execute(ABSENCE_DDL)
+    db.execute("""
+        INSERT INTO absence_history (
+            absence_id, scan_id, path, md5, size, reason,
+            qualified_at, scan_started_at
+        )
+        SELECT absence_id, scan_id, path, md5, size, reason,
+               qualified_at, scan_started_at
+        FROM absence_history_legacy
+    """)
+    db.execute("DROP TABLE absence_history_legacy")
+
+
+def volume_identity(root):
+    """Identite persistante fiable du support : UUID du systeme de
+    fichiers, via le materiel major:minor du point de montage dans
+    /dev/disk/by-uuid. Renvoie None en l'absence d'UUID fiable :
+    aucune disparition ni remplacement de contenu ne peut alors etre
+    qualifie ; une actualisation sans disparition reste autorisee
+    sous les protections existantes."""
+    info = root.stat()
+    major, minor = os.major(info.st_dev), os.minor(info.st_dev)
+    try:
+        entries = sorted(Path("/dev/disk/by-uuid").iterdir())
+    except OSError:
+        entries = []
+    for link in entries:
+        try:
+            device = link.stat()
+        except OSError:
+            continue
+        if (
+            os.major(device.st_rdev),
+            os.minor(device.st_rdev),
+        ) == (major, minor):
+            return "uuid:" + link.name
+    return None
+
+
+def _fallback_volume_id(root):
+    """Repli conservateur st_dev + inode de la racine : trace
+    d'audit uniquement, jamais une identite persistante fiable
+    entre redemarrages ; ne autorise aucune disparition."""
+    info = root.stat()
+    return "fallback:%d:%d" % (info.st_dev, info.st_ino)
+
+
+def _require_plain_parent(path, root):
+    """Chaque repertoire parent d'un chemin disparu, de son parent
+    jusqu'a la racine du perimetre, doit rester un repertoire
+    physique non ambigu ; toute divergence est refusee."""
+    current = Path(path).parent
+    while True:
+        try:
+            info = current.lstat()
+        except OSError:
+            raise ConsoleFailure(
+                INCONSISTENT, "Ambiguous parent directory"
+            ) from None
+        require(
+            stat.S_ISDIR(info.st_mode),
+            INCONSISTENT,
+            "Ambiguous parent directory",
+        )
+        if current == root:
+            return
+        current = current.parent
+
+
+def _scope_signature(adapter):
+    return (
+        str(adapter.root),
+        json.dumps(sorted(str(directory) for directory in adapter.directories)),
+        json.dumps({
+            "photo": sorted(adapter.photos),
+            "video": sorted(adapter.videos),
+        }, sort_keys=True),
+    )
+
+
 class ConsoleFailure(Exception):
     """Echec normalize porte son code d'erreur ferme."""
 
@@ -97,7 +291,7 @@ def error_code(exc):
         return exc.code
     if isinstance(exc, RuntimeError) and str(exc) == LOCK_BUSY_MESSAGE:
         return BUSY
-    if isinstance(exc, FileNotFoundError):
+    if isinstance(exc, (FileNotFoundError, PermissionError)):
         return DISK
     if isinstance(exc, RuntimeError) and str(exc) in DISK_MESSAGES:
         return DISK
@@ -278,7 +472,10 @@ def _open_reference(data):
         raise ConsoleFailure(PRECONDITION, "Local database unreadable") from None
 
 
-def _qualify(adapter, working_path, result, reference_count, reference_rows):
+def _qualify(
+    adapter, working_path, result, seen,
+    reference_count, reference_rows,
+):
     """Constat de scan : aucune garantie d'instantane atomique."""
     require(
         result["scan_status"] == "COMPLETE",
@@ -289,10 +486,9 @@ def _qualify(adapter, working_path, result, reference_count, reference_rows):
     require(processed > 0, INCONSISTENT, "Empty inventory")
     require(
         result["errors"] == 0
-        and result["cache_errors"] == 0
-        and result["unseen_assets"] == 0,
+        and result["cache_errors"] == 0,
         INCONSISTENT,
-        "Scan carries errors or unseen assets",
+        "Scan carries errors",
     )
     require(
         result["cached"] + result["hashed"] == processed,
@@ -311,7 +507,8 @@ def _qualify(adapter, working_path, result, reference_count, reference_rows):
         require(
             working.execute(
                 "SELECT COUNT(*) FROM assets"
-            ).fetchone()[0] == processed,
+            ).fetchone()[0]
+            == len(set(reference_rows) | seen),
             INCONSISTENT,
             "Asset count mismatch",
         )
@@ -358,6 +555,10 @@ def _qualify(adapter, working_path, result, reference_count, reference_rows):
     )
 
     for path, row in rows.items():
+        if path not in seen:
+            # Chemin non observe : examine ci-dessous comme
+            # disparition candidate, jamais comme presence.
+            continue
         candidate = Path(path)
         require(
             candidate.is_relative_to(adapter.root)
@@ -389,10 +590,81 @@ def _qualify(adapter, working_path, result, reference_count, reference_rows):
         path for path in reference_rows
         if path in rows and rows[path] != reference_rows[path]
     )
-    removed = sorted(set(reference_rows) - set(rows))
-    require(not removed, INCONSISTENT, "Removed assets forbidden")
+    stale = sorted(set(reference_rows) - seen)
+
+    # Disparitions qualifiees : chemin non retrouve pendant un scan
+    # integralement qualifie, puis confirmation d'absence au moment
+    # de la qualification. Un chemin encore present n'est pas une
+    # disparition : le scan etait incomplet.
+    observed_content = {
+        (row[9], row[4])
+        for path, row in rows.items()
+        if path in seen
+    }
+
+    removed = []
+    for path in stale:
+        # Le perimetre des anciens chemins non observes est verifie
+        # lui aussi ; lstat refuse tout lien symbolique ambigu.
+        candidate = Path(path)
+        require(
+            candidate.is_relative_to(adapter.root)
+            and any(
+                candidate.is_relative_to(directory)
+                for directory in adapter.directories
+            ),
+            INCONSISTENT,
+            "Unverified path outside configured scope",
+        )
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            md5, size = reference_rows[path][9], reference_rows[path][4]
+            removed.append((
+                path,
+                md5,
+                size,
+                "PATH_ABSENT_CONTENT_STILL_PRESENT"
+                if (md5, size) in observed_content
+                else "PATH_ABSENT_CONTENT_GONE",
+            ))
+            continue
+        except OSError:
+            raise ConsoleFailure(
+                INCONSISTENT, "Unverified absence unreadable"
+            ) from None
+        raise ConsoleFailure(
+            INCONSISTENT, "Unverified absence still present"
+        )
+
+    # Remplacement de contenu au meme chemin : identite MD5 + taille
+    # differente de la reference. La seule modification de
+    # metadonnees ne produit aucune preuve d'absence.
+    replaced = []
+    for path in sorted(set(reference_rows) & seen):
+        old_md5, old_size = reference_rows[path][9], reference_rows[path][4]
+        new_md5, new_size = rows[path][9], rows[path][4]
+        if (old_md5, old_size) != (new_md5, new_size):
+            replaced.append((
+                path,
+                old_md5,
+                old_size,
+                "CONTENT_REPLACED_STILL_PRESENT"
+                if (old_md5, old_size) in observed_content
+                else "CONTENT_REPLACED_GONE",
+            ))
+
+    # Les compteurs de retrait ne peuvent jamais depasser le nombre
+    # d'objets de reference.
     require(
-        processed == reference_count + len(added),
+        len(removed) <= reference_count
+        and len(replaced) <= reference_count,
+        INCONSISTENT,
+        "Removal counters exceed reference",
+    )
+
+    require(
+        processed == reference_count + len(added) - len(removed),
         INCONSISTENT,
         "Observed count inconsistent",
     )
@@ -401,6 +673,8 @@ def _qualify(adapter, working_path, result, reference_count, reference_rows):
         "rows": rows,
         "added": added,
         "modified": modified,
+        "removed": removed,
+        "replaced": replaced,
         "observed": processed,
     }
 
@@ -419,10 +693,19 @@ def _final_consistency(db, published_source, diff, reference_count):
             INCONSISTENT,
             "Final reference inconsistency",
         )
+    for (path, *_rest) in diff["removed"]:
+        require(
+            db.execute(
+                "SELECT 1 FROM assets WHERE path=?", (path,)
+            ).fetchone() is None,
+            INCONSISTENT,
+            "Final reference inconsistency",
+        )
     require(
         db.execute(
             "SELECT COUNT(*) FROM assets"
-        ).fetchone()[0] == reference_count + len(diff["added"]),
+        ).fetchone()[0]
+        == reference_count + len(diff["added"]) - len(diff["removed"]),
         INCONSISTENT,
         "Final asset count mismatch",
     )
@@ -430,7 +713,7 @@ def _final_consistency(db, published_source, diff, reference_count):
 
 def _publish(
     reference_path, working_path, digest, reference_count,
-    diff, result, emit,
+    diff, result, seen, adapter, config_path, emit,
 ):
     """Publication transactionnelle unique dans la reference existante."""
     columns = ", ".join(("path",) + DATA_COLUMNS + ("indexed_at",))
@@ -453,6 +736,52 @@ def _publish(
                 "Reference diverged since backup",
             )
 
+            # Qualification du perimetre et du support avant toute
+            # ecriture : preuve persistante liee a la generation.
+            db.execute(SCOPE_DDL)
+            evidence = db.execute("""
+                SELECT root, directories, extensions, volume_id
+                FROM scope_evidence ORDER BY evidence_id
+            """).fetchall()
+            scope_signature = _scope_signature(adapter)
+            volume = volume_identity(adapter.root)
+            require(
+                len(evidence) <= 1,
+                INCONSISTENT,
+                "Scope evidence inconsistent",
+            )
+            disappearances = (
+                bool(diff["removed"]) or bool(diff["replaced"])
+            )
+            if evidence:
+                require(
+                    tuple(evidence[0][:3]) == scope_signature,
+                    INCONSISTENT,
+                    "Scope changed",
+                )
+                if volume is not None:
+                    require(
+                        evidence[0][3] == volume,
+                        INCONSISTENT,
+                        "Media identity changed",
+                    )
+                if disappearances:
+                    # Sans identite persistante fiable du support,
+                    # aucune disparition ni remplacement n'est
+                    # qualifie ; une preuve fallback ne suffit
+                    # jamais.
+                    require(
+                        volume is not None,
+                        INCONSISTENT,
+                        "Trusted media identity required for absence qualification",
+                    )
+            else:
+                require(
+                    not disappearances,
+                    INCONSISTENT,
+                    "Scope evidence missing; run a no-removal refresh first",
+                )
+
             with closing(sqlite3.connect(
                 working_path.as_uri() + "?mode=ro", uri=True,
             )) as working:
@@ -471,6 +800,14 @@ def _publish(
                         for path in diff["modified"]
                     ))
 
+                # Retrait transactionnel des lignes disparues ;
+                # aucun fichier physique n'est supprime.
+                if diff["removed"]:
+                    db.executemany(
+                        "DELETE FROM assets WHERE path=?",
+                        ((path,) for (path, *_rest) in diff["removed"]),
+                    )
+
                 observed = set(diff["rows"])
                 resolved = [
                     (path,)
@@ -485,11 +822,51 @@ def _publish(
                     SELECT started_at, finished_at
                     FROM scan_history ORDER BY scan_id DESC LIMIT 1
                 """).fetchone()
+
+                if not evidence:
+                    # Etablissement initial conservateur du perimetre
+                    # et du support, lie a cette generation locale.
+                    # Sans UUID fiable, l'identite enregistree est
+                    # un repli d'audit, jamais une autorisation.
+                    db.execute("""
+                        INSERT INTO scope_evidence (
+                            root, directories, extensions, volume_id,
+                            established_at, scan_started_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        *scope_signature,
+                        volume if volume is not None
+                        else _fallback_volume_id(adapter.root),
+                        datetime.now(timezone.utc).isoformat(),
+                        latest[0],
+                    ))
+
                 stats = {
                     key: value
                     for key, value in result.items()
                     if key != "scan_id"
                 }
+                # Statistiques de l'inventaire effectivement publie :
+                # compteur brut des lignes non observees conserve
+                # pour audit, disparitions qualifiees exposees
+                # separement, unseen_assets residuel calcule sur la
+                # reference publiee, jamais force a zero.
+                published_paths = {
+                    row[0] for row in db.execute("SELECT path FROM assets")
+                }
+                residual_unseen = sum(
+                    1 for path in published_paths if path not in seen
+                )
+                stats["raw_unseen_assets"] = stats["unseen_assets"]
+                stats["qualified_removals"] = len(diff["removed"])
+                stats["qualified_replacements"] = len(diff["replaced"])
+                stats["unseen_assets"] = residual_unseen
+                require(
+                    stats["processed"] == len(published_paths)
+                    and residual_unseen == 0,
+                    INCONSISTENT,
+                    "Published statistics inconsistent",
+                )
                 cursor = db.execute("""
                     INSERT INTO scan_history (
                         started_at, finished_at, status, scan_limit,
@@ -498,6 +875,25 @@ def _publish(
                     ) VALUES (?, ?, 'COMPLETE', NULL, 0, 0, ?, NULL)
                 """, (latest[0], latest[1], json.dumps(stats)))
                 scan_id = cursor.lastrowid
+
+                if disappearances:
+                    # Preuves de disparition qualifiee, y compris les
+                    # remplacements de contenu au meme chemin, dans
+                    # la meme transaction que la publication.
+                    _ensure_absence_table(db)
+                    db.executemany("""
+                        INSERT INTO absence_history (
+                            scan_id, path, md5, size, reason,
+                            qualified_at, scan_started_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        (scan_id, path, md5, size, reason,
+                         latest[1], latest[0])
+                        for (path, md5, size, reason) in (
+                            diff["removed"] + diff["replaced"]
+                        )
+                    ))
 
             with closing(sqlite3.connect(
                 working_path.as_uri() + "?mode=ro", uri=True,
@@ -514,6 +910,58 @@ def _publish(
                     "Resolved error still present",
                 )
 
+            # Recontrole final avant le COMMIT effectif : montage,
+            # identite du support, configuration du perimetre relue
+            # et comparee a la signature du scan, observations
+            # d'absence (chemins et repertoires parents), empreintes
+            # physiques des contenus remplaces. Toute divergence
+            # entraine un rollback.
+            adapter.check_mount()
+            for directory in adapter.directories:
+                adapter.check_directory(directory)
+            require(
+                volume_identity(adapter.root) == volume,
+                INCONSISTENT,
+                "Media identity changed before commit",
+            )
+            try:
+                current_adapter = PhysicalInventoryAdapter(config_path)
+            except ValueError:
+                raise ConsoleFailure(
+                    INCONSISTENT, "Scope configuration invalid at commit"
+                ) from None
+            require(
+                _scope_signature(current_adapter) == scope_signature,
+                INCONSISTENT,
+                "Scope configuration changed during scan",
+            )
+            for (path, *_rest) in diff["removed"]:
+                try:
+                    Path(path).lstat()
+                except FileNotFoundError:
+                    _require_plain_parent(path, adapter.root)
+                    continue
+                except OSError:
+                    raise ConsoleFailure(
+                        INCONSISTENT, "Absence recheck unreadable"
+                    ) from None
+                raise ConsoleFailure(
+                    INCONSISTENT, "Qualified absence reappeared"
+                )
+            for (path, *_rest) in diff["replaced"]:
+                row = diff["rows"][path]
+                try:
+                    info = Path(path).stat()
+                except OSError:
+                    raise ConsoleFailure(
+                        INCONSISTENT, "Replaced content unreadable"
+                    ) from None
+                require(
+                    fingerprint(info) == tuple(row[4:9]),
+                    INCONSISTENT,
+                    "Replaced content changed after qualification",
+                )
+
             db.commit()
         except BaseException:
             db.rollback()
@@ -527,7 +975,7 @@ def _publish(
 
     outcome = (
         "PUBLISHED"
-        if diff["added"] or diff["modified"]
+        if diff["added"] or diff["modified"] or diff["removed"]
         else "NO_CHANGE"
     )
     return {
@@ -543,11 +991,11 @@ def _publish(
         "observed_count": diff["observed"],
         "added": len(diff["added"]),
         "modified": len(diff["modified"]),
-        "removed": 0,
+        "removed": len(diff["removed"]),
         "cached": result["cached"],
         "hashed": result["hashed"],
         "errors": result["errors"],
-        "unseen_assets": result["unseen_assets"],
+        "unseen_assets": residual_unseen,
         "cache_errors": result["cache_errors"],
         "finished_at": finished_at,
         "error_code": None,
@@ -621,7 +1069,7 @@ def refresh(data, config_path, emit):
 
             emit("qualification", "started")
             diff = _qualify(
-                adapter, working_path, result,
+                adapter, working_path, result, manager.last_seen,
                 reference_count, reference_rows,
             )
             emit("qualification", "ok",
@@ -629,12 +1077,13 @@ def refresh(data, config_path, emit):
                  observed=diff["observed"],
                  added=len(diff["added"]),
                  modified=len(diff["modified"]),
-                 removed=0)
+                 removed=len(diff["removed"]))
 
             emit("publication", "started")
             return _publish(
                 reference_path, working_path, digest,
-                reference_count, diff, result, emit,
+                reference_count, diff, result,
+                manager.last_seen, adapter, config_path, emit,
             )
         finally:
             for suffix in ("", "-wal", "-shm"):

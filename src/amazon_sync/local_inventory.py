@@ -26,6 +26,10 @@ class LocalInventoryManager:
         self.adapter = adapter
         self.db = sqlite3.connect(db_path)
 
+        # Ensemble des chemins reellement observes par le dernier
+        # parcours ; consomme par la qualification des disparitions.
+        self.last_seen = None
+
         self.db.row_factory = sqlite3.Row
 
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -451,6 +455,8 @@ class LocalInventoryManager:
         stats["cache_errors"] = self.db.execute(
             "SELECT COUNT(*) FROM errors"
         ).fetchone()[0]
+
+        self.last_seen = seen
 
         stats["unseen_assets"] = sum(
             1
