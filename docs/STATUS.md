@@ -120,3 +120,61 @@ Faisabilite technique bidirectionnelle demontree.
 
 ### Prochaine version
 V0.1 : industrialisation du connecteur Amazon.
+
+## L6-05-P02-M03 - Console d'enregistrement des arbitrages
+
+- src/decide_arbitrations_console.py : CLI sans argument,
+  entree JSON stricte sur stdin (<= 64 Kio), un document JSON
+  sur stdout (<= 4 Kio), progression JSONL bornee sur stderr.
+- Enregistre des decisions individuelles ou groupees (1 a 100
+  arbitrages) via la logique metier M02 existante
+  (heritage_absence.decide_arbitration, HeritageStore) ;
+  decided_by jamais fourni par le client.
+- Decisions humaines autorisées : RESTORE (intention seule),
+  ACCEPT_GAP, REQUEST_DELETION (demande PENDING_REVIEW seule,
+  confirmation explicite exigee) pour LOCAL_ABSENT et
+  AMAZON_ABSENT ; BOTH_ABSENT refuse (acceptation automatique
+  conservee). Aucune operation physique, aucun appel reseau.
+- Transaction unique BEGIN IMMEDIATE pour le groupe entier,
+  rollback integral au moindre echec ; sauvegarde coherence
+  via l'API Backup precedant toute ecriture ; base heritage
+  absente jamais initialisee silencieusement ; schema heritage
+  reste en version 2 (table additive arbitration_idempotency).
+- Idempotence : meme cle et meme requete (empreinte canonique
+  sha256) -> resultat enregistre restitue (outcome REPLAYED)
+  sans nouvelle ecriture ; le resultat enregistre est valide
+  strictement avant restitution (structure, nombre, selection,
+  decisions, statuts DECIDED, aucun champ inattendu), toute
+  incoherence -> HERITAGE_INCONSISTENT ; meme cle et requete
+  differente -> refus IDEMPOTENCY_CONFLICT.
+  La selection est independante de l'ordre. Le rejeu restitue
+  les identifiants dans l'ordre de la premiere execution.
+- Fraicheur du patrimoine : sous les verrous et avant toute
+  nouvelle decision, la derniere actualisation (refresh_history)
+  doit correspondre aux dernieres generations qualifiees de
+  local.db et amazon.db (local_scan_id, amazon_publication_id,
+  statistiques locales, erreurs et identites controlees selon
+  refresh_heritage_console) ; horodatages invalides ou perimes
+  ou patrimoine plus ancien -> HERITAGE_SOURCE_STALE ; sources
+  absentes, illisibles ou incompatibles ->
+  ENGINE_PRECONDITION_FAILED ; aucune actualisation automatique
+  des inventaires ; un rejeu authentique reste possible meme
+  apres evolution des inventaires.
+- Sauvegardes : consultation d'idempotence en lecture seule
+  sous les verrous avant toute sauvegarde ; un rejeu authentique
+  ou une collision de cle ne produit aucune sauvegarde ; toute
+  nouvelle decision dispose d'une sauvegarde coherence verifiee
+  prealable ; backup_verified est vrai uniquement lorsqu'une
+  sauvegarde verifiee precede la reponse (faux pour REPLAYED).
+- Codes retour : 0 si OK, 1 si FAIL ; codes d'erreur fermes :
+  ENGINE_BUSY, ENGINE_PRECONDITION_FAILED,
+  HERITAGE_SOURCE_STALE,
+  ARBITRATION_REQUEST_INVALID, ARBITRATION_CONFIRMATION_REQUIRED,
+  ARBITRATION_STATE_CONFLICT, ARBITRATION_SITUATION_FORBIDDEN,
+  IDEMPOTENCY_CONFLICT, HERITAGE_BACKUP_FAILED,
+  HERITAGE_INCONSISTENT, ENGINE_RESULT_UNKNOWN.
+- Entrees : decision chainee strictement, identifiants bornes
+  1..2^63-1 (capacite SQLite), imbrication JSON limitee a une
+  profondeur de 8, protections existantes conservees.
+- Tests : tests/test_decide_arbitrations_console.py (bases
+  synthetiques temporaires uniquement).
