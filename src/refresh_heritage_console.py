@@ -45,9 +45,29 @@ faisant autorite, les observations, la preuve refresh_history et
 les controles finaux. publication/started est emise avant la
 tentative de COMMIT, publication/ok uniquement apres sa
 confirmation.
+
+L6-05-P02-M02 : consommation des preuves persistantes de
+disparition qualifiee produites par P02-M01 (absence_history cote
+local, absence_evidence cote Amazon), dans la meme transaction que
+l'actualisation :
+- les emplacements dont la disparition est qualifiee et coherente
+  avec l'inventaire actuellement publie transitent vers ABSENT ;
+  l'historique (contenus, localisations, premieres/dernieres
+  observations, evenements) est integralement preserve ;
+- chaque preuve est traitee une seule fois (absence_processing),
+  y compris quand plusieurs generations d'inventaire precedent
+  l'actualisation ; une preuve invalide ou incoherente avec
+  l'inventaire publie refuse la publication ;
+- les arbitrages persistants sont crees par identite de contenu
+  (MD5 + taille), jamais par fichier ; une decision memorisee n'est
+  reutilisee que si la situation est inchangee, sinon elle est
+  declaree obsolete ; seuls les contenus concernes sont touches.
 Regle fondamentale : H_apres = H_avant UNION L UNION A, identite
-MD5 normalise + taille. Aucune inference d'absence, aucune
-modification de desired_state, aucun COMMIT intermediaire.
+MD5 normalise + taille. Aucune inference d'absence hors preuve
+qualifiee, aucune modification de desired_state, aucun COMMIT
+intermediaire. Aucune restauration automatique : une decision de
+restauration n'est qu'une intention ; aucune demande de suppression
+n'est une autorisation d'execution physique.
 Publication incertaine post-COMMIT : ENGINE_RESULT_UNKNOWN,
 published=null. Aucun retry, aucune restauration automatique.
 """
@@ -62,6 +82,7 @@ from pathlib import Path
 
 from amazon_sync.download_manager import execution_lock
 from amazon_sync.heritage_store import HeritageStore
+from amazon_sync import heritage_absence
 from amazon_sync.local_inventory import fingerprint
 from amazon_sync.physical_inventory import PhysicalInventoryAdapter
 
@@ -306,12 +327,22 @@ def _qualify_local(stack, data, config_path):
         )
         rows.append((md5.lower(), size, path, filename, captured))
         pairs.add((md5.lower(), size))
+    try:
+        absence = heritage_absence.load_local_evidence(db)
+    except ValueError as exc:
+        raise ConsoleFailure(
+            SOURCE_INCONSISTENT, "Invalid absence evidence"
+        ) from None
     return {
         "scan_id": scan[0],
         "finished_at": scan[2],
         "count": count,
         "rows": rows,
         "pairs": pairs,
+        "absence": absence,
+        "identities": {
+            (md5, size, path) for md5, size, path, _, _ in rows
+        },
     }
 
 
@@ -365,12 +396,23 @@ def _qualify_remote(stack, data):
     """):
         rows.append((md5.lower(), size, amazon_id, filename, captured))
         pairs.add((md5.lower(), size))
+    try:
+        absence = heritage_absence.load_remote_evidence(db)
+    except ValueError as exc:
+        raise ConsoleFailure(
+            SOURCE_INCONSISTENT, "Invalid absence evidence"
+        ) from None
     return {
         "publication_id": publication[0],
         "published_at": publication[1],
         "count": count,
         "rows": rows,
         "pairs": pairs,
+        "absence": absence,
+        "identities": {
+            (md5, size, amazon_id)
+            for md5, size, amazon_id, _, _ in rows
+        },
     }
 
 
@@ -458,6 +500,12 @@ def _snapshot(store):
     """Photographie logique faisant autorite, dans la transaction."""
     db = store.db
     deletion_columns = _deletion_columns(db)
+    tables = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
     return {
         "contents": db.execute(
             "SELECT content_id, md5, size, desired_state, first_seen, "
@@ -484,10 +532,20 @@ def _snapshot(store):
                 ", ".join(REFRESH_HISTORY_COLUMNS)
             )
         ).fetchall(),
+        "absence_processing": db.execute(
+            "SELECT {} FROM absence_processing ORDER BY processing_id".format(
+                ", ".join(heritage_absence.PROCESSING_COLUMNS)
+            )
+        ).fetchall() if "absence_processing" in tables else [],
+        "arbitrations": db.execute(
+            "SELECT {} FROM arbitrations ORDER BY arbitration_id".format(
+                ", ".join(heritage_absence.ARBITRATION_COLUMNS)
+            )
+        ).fetchall() if "arbitrations" in tables else [],
     }
 
 
-def _final_checks(store, snap, local, remote, before, after):
+def _final_checks(store, snap, local, remote, before, after, transitioned):
     """Controles de conservation avant COMMIT effectif."""
     db = store.db
     require(
@@ -559,6 +617,20 @@ def _final_checks(store, snap, local, remote, before, after):
                 HERITAGE_INCONSISTENT,
                 "Positive observation not recorded as PRESENT",
             )
+        elif (content_id, backend, locator) in transitioned:
+            # Disparition qualifiee : seule la transition vers ABSENT
+            # est autorisee ; premieres et dernieres observations
+            # preservees.
+            require(
+                row[3] == "ABSENT",
+                HERITAGE_INCONSISTENT,
+                "Qualified absence transition invalid",
+            )
+            require(
+                row[5] == last_seen,
+                HERITAGE_INCONSISTENT,
+                "Qualified absence altered observation dates",
+            )
         else:
             # Non observee positivement : etat historique conserve,
             # aucune nouvelle transition, last_seen non actualise.
@@ -578,18 +650,101 @@ def _final_checks(store, snap, local, remote, before, after):
         HERITAGE_INCONSISTENT,
         "Historical events altered",
     )
-    # Demandes de suppression : conservation integrale, aucune
-    # modification, insertion ni suppression autorisee.
+    # Demandes de suppression : conservation integrale. Seule
+    # transition autorisee : l'annulation transactionnelle et auditee
+    # (CANCELLED) d'une demande liee a une decision REQUEST_DELETION
+    # devenue obsolete pendant le traitement ; les demandes
+    # independantes restent strictement identiques, aucune insertion
+    # ni suppression n'est autorisee.
     deletion_columns = _deletion_columns(db)
-    require(
-        [tuple(row) for row in db.execute(
+    current_requests = {
+        row[0]: tuple(row) for row in db.execute(
             "SELECT {} FROM deletion_requests ORDER BY request_id".format(
                 ", ".join(deletion_columns)
             )
-        ).fetchall()] == [tuple(row) for row in snap["deletion_requests"]],
+        ).fetchall()
+    }
+    status_index = (
+        deletion_columns.index("status")
+        if "status" in deletion_columns else -1
+    )
+    reason_index = (
+        deletion_columns.index("reason")
+        if "reason" in deletion_columns else -1
+    )
+    requested_by_index = (
+        deletion_columns.index("requested_by")
+        if "requested_by" in deletion_columns else -1
+    )
+    content_index = (
+        deletion_columns.index("content_id")
+        if "content_id" in deletion_columns else -1
+    )
+    # Arbitrages de suppression devenus obsoletes pendant le
+    # traitement : seule une decision REQUEST_DELETION memorisee
+    # peut porter une demande liee.
+    obsoleted = {}
+    for row in snap["arbitrations"]:
+        if row[5] not in ("PENDING", "DECIDED"):
+            continue
+        if row[6] != "REQUEST_DELETION":
+            continue
+        current = db.execute(
+            "SELECT status FROM arbitrations"
+            " WHERE arbitration_id=?",
+            (row[0],),
+        ).fetchone()
+        if current is not None and current[0] == "OBSOLETE":
+            obsoleted[row[0]] = row[1]
+    cancellable = set()
+    if (
+        status_index >= 0
+        and reason_index >= 0
+        and requested_by_index >= 0
+        and content_index >= 0
+    ):
+        for row in snap["deletion_requests"]:
+            if (
+                row[status_index] != "PENDING_REVIEW"
+                or row[requested_by_index]
+                != heritage_absence.DELETION_REQUEST_BY
+            ):
+                continue
+            try:
+                parsed = json.loads(row[reason_index])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            linked = parsed.get("arbitration_id")
+            if (
+                type(linked) is int
+                and obsoleted.get(linked) == row[content_index]
+            ):
+                cancellable.add(row[0])
+    require(
+        len(current_requests) == len(snap["deletion_requests"]),
         HERITAGE_INCONSISTENT,
         "Deletion decisions altered",
     )
+    for row in snap["deletion_requests"]:
+        current = current_requests.get(row[0])
+        require(
+            current is not None,
+            HERITAGE_INCONSISTENT,
+            "Deletion decisions altered",
+        )
+        if current == tuple(row):
+            continue
+        require(
+            row[0] in cancellable
+            and current[status_index] == "CANCELLED"
+            and current[:status_index] == tuple(row)[:status_index]
+            and current[status_index + 1:]
+            == tuple(row)[status_index + 1:],
+            HERITAGE_INCONSISTENT,
+            "Deletion decisions altered",
+        )
     # Historique des actualisations : lignes anterieures conservees,
     # une seule nouvelle preuve par publication reussie.
     current_history = {
@@ -605,6 +760,52 @@ def _final_checks(store, snap, local, remote, before, after):
         HERITAGE_INCONSISTENT,
         "Refresh history inconsistent",
     )
+    # Traceabilite des preuves : aucune ligne de traitement anterieure
+    # n'est modifiee ni supprimee (table additive en accumulation).
+    current_processing = {
+        tuple(row)
+        for row in db.execute(
+            "SELECT {} FROM absence_processing".format(
+                ", ".join(heritage_absence.PROCESSING_COLUMNS)
+            )
+        )
+    }
+    require(
+        {tuple(row) for row in snap["absence_processing"]}
+        <= current_processing,
+        HERITAGE_INCONSISTENT,
+        "Absence processing history altered",
+    )
+    # Arbitrages anterieurs : conservation integrale, seule une
+    # transition explicite vers OBSOLETE est autorisee.
+    current_arbitrations = {
+        row[0]: tuple(row)
+        for row in db.execute(
+            "SELECT {} FROM arbitrations".format(
+                ", ".join(heritage_absence.ARBITRATION_COLUMNS)
+            )
+        )
+    }
+    for row in snap["arbitrations"]:
+        current = current_arbitrations.get(row[0])
+        require(
+            current is not None,
+            HERITAGE_INCONSISTENT,
+            "Historical arbitration lost",
+        )
+        require(
+            current[:5] == tuple(row[:5])
+            and current[6:] == tuple(row[6:]),
+            HERITAGE_INCONSISTENT,
+            "Historical arbitration altered",
+        )
+        if current[5] != row[5]:
+            require(
+                row[5] in ("PENDING", "DECIDED")
+                and current[5] == "OBSOLETE",
+                HERITAGE_INCONSISTENT,
+                "Arbitration transition unauthorized",
+            )
     final_pairs = {
         tuple(row)
         for row in db.execute("SELECT md5, size FROM contents")
@@ -661,6 +862,10 @@ def _significance(store, snap, before, after):
         "CONTENT_DISCOVERED",
         "LOCATION_DISCOVERED",
         "DELETED_CONTENT_REAPPEARED",
+        "LOCATION_ABSENT",
+        "ARBITRATION_OPENED",
+        "ARBITRATION_OBSOLETE",
+        "ARBITRATION_DECIDED",
     }:
         return True
     for (content_id, md5, size, state,
@@ -689,11 +894,22 @@ def _publish(data, local, remote, emit):
                 "PRAGMA user_version"
             ).fetchone()[0] < 2:
                 store.migrate_refresh_history()
+            # Tables additives des disparitions/arbitrages, dans la
+            # transaction globale : un arret avant COMMIT ne laisse
+            # aucune trace partielle.
+            heritage_absence.ensure_schema(store.db)
             before = store.stats()
             snap = _snapshot(store)
             emit("observation", "started")
             _observe(store, "LOCAL", local["rows"])
             _observe(store, "AMAZON", remote["rows"])
+            absence_result = heritage_absence.process_absences(
+                store,
+                local["absence"],
+                remote["absence"],
+                local["identities"],
+                remote["identities"],
+            )
             after = store.stats()
             significant = _significance(store, snap, before, after)
             finished_at = datetime.now(timezone.utc).isoformat()
@@ -712,9 +928,14 @@ def _publish(data, local, remote, emit):
                     "events_added": after["events"] - before["events"],
                     "local_finished_at": local["finished_at"],
                     "amazon_published_at": remote["published_at"],
+                    "absences": absence_result["outcomes"],
+                    "arbitrations": absence_result["arbitrations"],
                 },
             )
-            _final_checks(store, snap, local, remote, before, after)
+            _final_checks(
+                store, snap, local, remote, before, after,
+                absence_result["transitioned"],
+            )
         except BaseException as exc:
             if store.db.in_transaction:
                 store.db.rollback()
