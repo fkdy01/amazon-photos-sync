@@ -48,6 +48,23 @@ src/plan_sync.py.
 Mode historique : review_invalid_content=False reproduit
 exactement le comportement de src/plan_sync.py (le contenu de taille
 nulle y reste UPLOAD/DOWNLOAD/... selon la regle historique).
+
+Arbitrage patrimonial (L6-05-M01, decisions D40/D41/D42) : les
+decisions applicable (mapping identite -> decision fourni par
+l'appelant) intervenant apres les protections absolues :
+
+- RESTORE (D42=A) : la revue de disparition unilaterale devient un
+  transfert (LOCAL_ABSENT -> DOWNLOAD, AMAZON_ABSENT -> UPLOAD). Le
+  RESTORE ne contourne jamais REVIEW_DELETION, REVIEW_INVALID_CONTENT
+  ni une contradiction de journaux (REVIEW_UPLOAD).
+- ACCEPT_GAP (D40=A) : l'ecart unilaterale est acte (ACCEPTED_GAP) ;
+  comptabilise, jamais ecrit dans le CSV.
+- ACCEPT_DISAPPEARANCE (D41=B) : la disparition bilaterale est
+  acceptee (ACCEPTED_DISAPPEARANCE), sans restauration ni revue.
+
+Les actions ACCEPTED_GAP et ACCEPTED_DISAPPEARANCE rejoignent COMMON
+au-dela du CSV (CSV_EXCLUDED) : elles alimentent compteurs et volumes
+de la synthese uniquement.
 """
 
 import csv
@@ -80,6 +97,8 @@ UPLOAD = "UPLOAD"
 REVIEW_MISSING_AMAZON = "REVIEW_MISSING_AMAZON"
 DOWNLOAD = "DOWNLOAD"
 REVIEW_MISSING_LOCAL = "REVIEW_MISSING_LOCAL"
+ACCEPTED_GAP = "ACCEPTED_GAP"
+ACCEPTED_DISAPPEARANCE = "ACCEPTED_DISAPPEARANCE"
 
 ACTIONS = frozenset({
     REVIEW_DELETION, REVIEW_INVALID_CONTENT, COMMON,
@@ -88,11 +107,19 @@ ACTIONS = frozenset({
     REVIEW_FORMAT, REVIEW_MISSING_BOTH,
     UPLOAD, REVIEW_MISSING_AMAZON,
     DOWNLOAD, REVIEW_MISSING_LOCAL,
+    ACCEPTED_GAP, ACCEPTED_DISAPPEARANCE,
 })
 
-CSV_ACTIONS = ACTIONS - {COMMON}
+# Actions comptabilisees dans la synthese mais jamais ecrites dans
+# le CSV : COMMON (deja present des deux cotes) et les ecarts
+# acceptes par arbitrage patrimonial (D40=A).
+CSV_EXCLUDED = frozenset({
+    COMMON, ACCEPTED_GAP, ACCEPTED_DISAPPEARANCE,
+})
 
-BUSINESS_FINGERPRINT_VERSION = 2
+CSV_ACTIONS = ACTIONS - CSV_EXCLUDED
+
+BUSINESS_FINGERPRINT_VERSION = 3
 
 
 def identity_key(row):
@@ -107,6 +134,24 @@ def _confirmed(upload):
     )
 
 
+def _arbitrated(arbitration, situation):
+    """Action decoulant d'une decision d'arbitrage applicable.
+
+    Seules des decisions deja filtrees par l'appelant (statut
+    DECIDED, non obsoletes, situation concordant avec l'observation
+    courante) sont transmises. RESTORE transforme la revue de
+    disparition unilaterale en transfert (D42=A) ; ACCEPT_GAP
+    acte l'ecart accepte (D40=A) ; toute autre valeur (dont
+    REQUEST_DELETION, geree par REVIEW_DELETION) laisse la regle
+    historique s'appliquer.
+    """
+    if arbitration == "ACCEPT_GAP":
+        return ACCEPTED_GAP
+    if arbitration == "RESTORE":
+        return DOWNLOAD if situation == "LOCAL_ABSENT" else UPLOAD
+    return None
+
+
 def classify(
     identity,
     local,
@@ -118,6 +163,7 @@ def classify(
     pilot_upload=None,
     review_invalid_content=True,
     qualified_journals=False,
+    arbitration=None,
 ):
     """Action unique pour une identite donnee ; None si absente."""
     if history is not None and (
@@ -154,7 +200,24 @@ def classify(
                 if (
                     main_upload is None or confirmed_main
                 ) and (pilot_upload is None or confirmed_pilot):
-                    return REVIEW_MISSING_LOCAL
+                    # D42=A / D40=A : une decision applicable ne
+                    # contourne jamais une contradiction de journaux
+                    # (REVIEW_UPLOAD ci-dessus), mais resout la
+                    # revue REVIEW_MISSING_LOCAL quand la
+                    # disparition locale est confirmee par le
+                    # journal. Une identite hors perimetre
+                    # photographique ne recoit aucune action
+                    # d'arbitrage : REVIEW_FORMAT n'est jamais
+                    # contourne.
+                    if (
+                        identity in local_other
+                        or identity in remote_other
+                    ):
+                        return REVIEW_MISSING_LOCAL
+                    return (
+                        _arbitrated(arbitration, "LOCAL_ABSENT")
+                        or REVIEW_MISSING_LOCAL
+                    )
                 return REVIEW_UPLOAD
             # Journaux incertains : revue conservatrice.
             return REVIEW_UPLOAD
@@ -177,13 +240,24 @@ def classify(
     if identity in local_other or identity in remote_other:
         return REVIEW_FORMAT
     if local is None and remote is None:
+        if arbitration == "ACCEPT_DISAPPEARANCE":
+            # Disparition bilaterale qualifiee acceptee
+            # automatiquement (D41=B) : aucune restauration, aucune
+            # revue, comptabilisee seulement.
+            return ACCEPTED_DISAPPEARANCE
         return REVIEW_MISSING_BOTH
     if local is not None:
+        arbitrated = _arbitrated(arbitration, "AMAZON_ABSENT")
+        if arbitrated is not None:
+            return arbitrated
         return (
             REVIEW_MISSING_AMAZON
             if history is not None and history["known_amazon"]
             else UPLOAD
         )
+    arbitrated = _arbitrated(arbitration, "LOCAL_ABSENT")
+    if arbitrated is not None:
+        return arbitrated
     return (
         REVIEW_MISSING_LOCAL
         if history is not None and history["known_local"]
@@ -202,6 +276,7 @@ def build_plan(
     is_photo=None,
     review_invalid_content=True,
     qualified_journals=False,
+    arbitrations=None,
 ):
     """Rapprochement complet ; entrees CSV, compteurs et volumes.
 
@@ -212,6 +287,9 @@ def build_plan(
     is_photo : predicat optionnel sur reference_filename pour le
     perimetre des identites purement historiques. qualified_journals
     active les regles de contradiction des journaux du mode qualifie.
+    arbitrations : mapping identite -> decision applicable
+    (RESTORE, ACCEPT_GAP ou ACCEPT_DISAPPEARANCE), deja filtree par
+    l'appelant ; absent = comportement strictement historique.
     """
     local_other = set(local_other)
     remote_other = set(remote_other)
@@ -252,10 +330,14 @@ def build_plan(
             pilot_row,
             review_invalid_content=review_invalid_content,
             qualified_journals=qualified_journals,
+            arbitration=(
+                arbitrations.get(identity)
+                if arbitrations else None
+            ),
         )
         counts[action] += 1
         volumes[action] += identity[1]
-        if action == COMMON:
+        if action in CSV_EXCLUDED:
             continue
 
         source = local_row or remote_row
@@ -311,6 +393,7 @@ def business_fingerprint(
     uploads_pilot,
     heritage=(),
     scope=None,
+    arbitrations=(),
 ):
     """Empreinte SHA-256 des entrees metier independantes des
     generations de source.
@@ -328,6 +411,9 @@ def business_fingerprint(
       entree par identite patrimoniale ;
     - scope : {"root": str|null, "directories": [...] trie,
       "extensions": [...] trie et normalisees en minuscules}.
+    - arbitrations : (md5, size, decision), une entree par decision
+      patrimoniale applicable au plan ; les preuves qualifiees ne
+      font pas partie de l'empreinte.
 
     Une valeur absente est serializee null ; une chaine vide reste
     une chaine vide : les deux sont distincts.
@@ -355,6 +441,9 @@ def business_fingerprint(
             "directories": sorted(scope.get("directories") or []),
             "extensions": sorted(scope.get("extensions") or []),
         },
+        "arbitrations": sorted(
+            [list(item) for item in arbitrations]
+        ),
     }
     blob = json.dumps(
         payload,

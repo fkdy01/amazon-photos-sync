@@ -19,7 +19,8 @@ Contrat terminal (version 1) :
   (objet action -> entier|null), volumes_octets (objet action ->
   entier|null), error_code (chaine|null). Code retour 0 pour OK,
   1 pour FAIL. actions et volumes_octets comptabilisent COMMON ;
-  row_count compte les lignes du CSV sans en-tete ni COMMON.
+  row_count compte les lignes du CSV sans en-tete ni les actions
+  exclues du CSV (COMMON, ACCEPTED_GAP, ACCEPTED_DISAPPEARANCE).
 - stderr : progression JSONL bornee (<= 64 Kio), phases
   qualification / generation / publication, etats started / ok /
   failed. qualification ok : local_assets, amazon_assets ;
@@ -70,8 +71,9 @@ business_fingerprint, expires_at.
 
 Empreinte metier (verification console, sans duplication de la
 logique de classification) : payload JSON des collections triees
-{"version":2, "protected", "locations", "uploads_main",
-"uploads_pilot", "heritage", "scope"} ou protected porte
+{"version":3, "protected", "locations", "uploads_main",
+"uploads_pilot", "heritage", "scope", "arbitrations"} ou protected
+porte
 (md5, size, kind) avec kind DELETE_STATE ou DELETION_REQUEST,
 locations porte (md5, size, backend, locator, observed_state), les
 journaux portent (md5, size, status, amazon_id), heritage porte
@@ -79,6 +81,9 @@ journaux portent (md5, size, status, amazon_id), heritage porte
 patrimoniale et scope porte {"root", "directories", "extensions"}
 normalises (extensions en minuscules, listes triees) ; une valeur
 absente est null, une chaine vide reste une chaine vide.
+arbitrations porte (md5, size, decision) par decision patrimoniale
+applicable (RESTORE, ACCEPT_GAP ou ACCEPT_DISAPPEARANCE), independante
+des preuves qualifiees.
 Serialisation
 json.dumps(payload, ensure_ascii=True, sort_keys=True,
 separators=(",", ":")) puis SHA-256 des octets UTF-8. Voir
@@ -120,6 +125,7 @@ from amazon_sync.download_manager import execution_lock
 from amazon_sync.heritage_store import HeritageStore
 from amazon_sync.plan_generator import (
     CSV_ACTIONS,
+    CSV_EXCLUDED,
     CSV_DELIMITER,
     PLAN_COLUMNS,
     build_plan,
@@ -639,6 +645,98 @@ def _load_observations(stack, data, config_path):
         """)
     ]
 
+    # Cotes patrimoniaux incertains : emplacement UNKNOWN sans copie
+    # presente. La situation patrimoniale n'est pas qualifiee ; une
+    # decision unilaterale conservee n'y est pas appliquee. UNKNOWN
+    # n'est jamais assimile a ABSENT.
+    uncertain_sides = set()
+    observed_states = {}
+    for content_md5, size, backend, locator, observed in locations:
+        observed_states.setdefault(
+            (content_md5, size, backend), set()
+        ).add(observed)
+    for (content_md5, size, backend), bucket in (
+        observed_states.items()
+    ):
+        if "PRESENT" not in bucket and "UNKNOWN" in bucket:
+            uncertain_sides.add((content_md5, size, backend))
+
+    # Arbitrages patrimoniaux decides (L6-05-M01). Une decision
+    # n'est applicable que si le cote disparu enregistre concorde
+    # avec l'observation courante ; la ligne la plus recente par
+    # identite fait foi. Les decisions REQUEST_DELETION ne sont
+    # jamais transmises : le circuit de suppression existant
+    # (REVIEW_DELETION) reste seul competent.
+    arbitrations = {}
+    if heritage_db.execute(
+        "SELECT 1 FROM sqlite_master"
+        " WHERE type='table' AND name='arbitrations'"
+    ).fetchone() is not None:
+        try:
+            arbitration_rows = heritage_db.execute("""
+                SELECT c.md5, c.size, a.decision, a.situation
+                FROM arbitrations a JOIN contents c
+                    ON c.content_id = a.content_id
+                WHERE a.status = 'DECIDED'
+                  AND a.decision IN (
+                      'RESTORE', 'ACCEPT_GAP',
+                      'ACCEPT_DISAPPEARANCE'
+                  )
+                ORDER BY a.arbitration_id
+            """).fetchall()
+        except sqlite3.Error:
+            raise ConsoleFailure(
+                HERITAGE_INCONSISTENT,
+                "Arbitration table unreadable",
+            ) from None
+        for row in arbitration_rows:
+            identity = (row["md5"].lower(), row["size"])
+            in_local = identity in local
+            in_remote = identity in remote
+            decision = row["decision"]
+            situation = row["situation"]
+            if decision == "ACCEPT_DISAPPEARANCE":
+                # Disparition bilaterale qualifiee uniquement :
+                # situation enregistree BOTH_ABSENT et aucun cote
+                # present (acceptation automatique, D41=B).
+                if (
+                    situation != "BOTH_ABSENT"
+                    or in_local
+                    or in_remote
+                ):
+                    continue
+            elif decision in ("RESTORE", "ACCEPT_GAP"):
+                # Disparition unilaterale : la decision n'est
+                # applicable que du cote ou elle a ete enregistree,
+                # jamais reinterpretee pour le cote oppose.
+                # LOCAL_ABSENT exige local absent et Amazon
+                # present ; AMAZON_ABSENT exige Amazon absent et
+                # local present. Le schema contraint situation aux
+                # seules disparitions qualifiees : UNKNOWN n'y
+                # figure jamais et n'est jamais assimile a ABSENT.
+                if situation == "LOCAL_ABSENT":
+                    applicable = not in_local and in_remote
+                elif situation == "AMAZON_ABSENT":
+                    applicable = in_local and not in_remote
+                else:
+                    applicable = False
+                if not applicable:
+                    continue
+                if (
+                    (identity[0], identity[1], "LOCAL")
+                    in uncertain_sides
+                    or (identity[0], identity[1], "AMAZON")
+                    in uncertain_sides
+                ):
+                    # Incertitude patrimoniale sur un cote : la
+                    # decision conservee n'est appliquee qu'a une
+                    # situation qualifiee.
+                    continue
+            else:
+                # Decision transmissible inconnue : jamais appliquee.
+                continue
+            arbitrations[identity] = decision
+
     return {
         "is_photo": is_photo,
         "scope": scope,
@@ -654,6 +752,14 @@ def _load_observations(stack, data, config_path):
         ],
         "protected": protected,
         "locations": locations,
+        "arbitrations": arbitrations,
+        # Empreinte metier : une entree par identite, derivee du
+        # mapping final des decisions retenues (meme donnees que
+        # build_plan).
+        "arbitration_entries": sorted(
+            (identity[0], identity[1], decision)
+            for identity, decision in arbitrations.items()
+        ),
         "main_uploads": _read_upload_journal(stack, data, "uploads.db"),
         "pilot_uploads": _read_upload_journal(
             stack, data, "uploads-pilot.db"
@@ -683,6 +789,7 @@ def _prepare(local, remote, heritage, observations):
         pilot_uploads=observations["pilot_uploads"],
         is_photo=observations["is_photo"],
         qualified_journals=True,
+        arbitrations=observations["arbitrations"],
     )
     csv_text = render_csv(result["entries"])
     csv_bytes = csv_text.encode("utf-8")
@@ -694,6 +801,7 @@ def _prepare(local, remote, heritage, observations):
         _journal_uploads(observations["pilot_uploads"]),
         heritage=observations["heritage"],
         scope=observations["scope"],
+        arbitrations=observations["arbitration_entries"],
     )
 
     generated_at = datetime.now(timezone.utc)
@@ -786,7 +894,7 @@ def _validate_plan(csv_bytes, result, manifest):
         recount[action] = recount.get(action, 0) + 1
         volumes[action] = volumes.get(action, 0) + int(size)
     for action, count in result["counts"].items():
-        if action != "COMMON":
+        if action not in CSV_EXCLUDED:
             require(
                 recount.get(action, 0) == count,
                 PUBLICATION_FAILED,
@@ -797,15 +905,16 @@ def _validate_plan(csv_bytes, result, manifest):
         PUBLICATION_FAILED,
         "Plan counters inconsistent",
     )
-    # Volumes recalcules depuis les lignes CSV : COMMON est
-    # comptabilise mais jamais ecrit, donc jamais present ici.
+    # Volumes recalcules depuis les lignes CSV : COMMON, ACCEPTED_GAP
+    # et ACCEPTED_DISAPPEARANCE sont comptabilises mais jamais ecrits,
+    # donc jamais presents ici.
     require(
-        "COMMON" not in recount,
+        not (set(recount) & CSV_EXCLUDED),
         PUBLICATION_FAILED,
-        "COMMON must not be written to the plan CSV",
+        "CSV-excluded actions must not be written to the plan CSV",
     )
     for action, volume in result["volumes"].items():
-        if action != "COMMON":
+        if action not in CSV_EXCLUDED:
             require(
                 volumes.get(action, 0) == volume,
                 PUBLICATION_FAILED,

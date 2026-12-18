@@ -2277,3 +2277,263 @@ def test_327_r1c_zero_counters_without_evidence_stay_valid(
     publish_env(env, capsys, outcome="NO_CHANGE")
     assert arbitration_rows(env) == []
     assert processing_rows(env) == []
+
+
+def test_328_accept_gap_reused_when_proofs_renewed(
+    tmp_path, monkeypatch, capsys
+):
+    """D41=B : preuves qualifiees renouvelees mais realite
+    fonctionnelle identique : la decision ACCEPT_GAP memorisee est
+    reutilisee, sans obsolescence ni nouvelle sollicitation."""
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    arbitration = sole_arbitration(env)
+    assert arbitration["situation"] == "LOCAL_ABSENT"
+    decide(env, arbitration["arbitration_id"], "ACCEPT_GAP")
+
+    # Preuve qualifiee renouvelee : nouvelle generation avec
+    # compteurs, meme contenu, meme disparition fonctionnelle.
+    with closing(sqlite3.connect(env["local"])) as db:
+        db.execute(LOCAL_ABSENCE_DDL)
+        scan_id, _, _ = insert_scan_generation(db, qualified=(1, 0))
+        db.commit()
+    add_raw_local_evidence(
+        env, scan_id, str(env["photos"] / "c1.jpg"),
+        env["md5"]["c1.jpg"], len(FILES["c1.jpg"]),
+    )
+
+    publish_env(env, capsys, outcome="NO_CHANGE")
+    stats = latest_stats(env)
+    assert stats["arbitrations"] == {
+        "opened": 0, "reused": 1, "obsolete": 0,
+    }
+    assert stats["absences"]["already_absent"] == 1
+    rows = arbitration_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["arbitration_id"] == arbitration["arbitration_id"]
+    assert rows[0]["status"] == "DECIDED"
+    assert rows[0]["decision"] == "ACCEPT_GAP"
+    # Aucune nouvelle sollicitation ulterieure.
+    assert len(events_of_type(env, "ARBITRATION_OPENED")) == 1
+    assert len(events_of_type(env, "ARBITRATION_DECIDED")) == 1
+
+
+def test_329_reappearance_then_new_disappearance(
+    tmp_path, monkeypatch, capsys
+):
+    """D41=B : la reapparition obsolette la decision ACCEPT_GAP ;
+    une disparition ulterieure ouvre un nouvel arbitrage."""
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    arbitration = sole_arbitration(env)
+    decide(env, arbitration["arbitration_id"], "ACCEPT_GAP")
+
+    restore_local_content(env, "c1.jpg")
+    publish_env(env, capsys)
+    rows = arbitration_rows(env)
+    # Les deux cotes sont de nouveau presentes : la decision
+    # memorisee est obsoletsee, sans nouvel arbitrage.
+    assert len(rows) == 1
+    assert rows[0]["status"] == "OBSOLETE"
+    assert rows[0]["decision"] == "ACCEPT_GAP"
+
+    # Nouvelle disparition locale : la situation change de nouveau,
+    # aucun arbitrage n'est reutilise.
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    rows = arbitration_rows(env)
+    assert len(rows) == 2
+    assert rows[0]["status"] == "OBSOLETE"
+    assert rows[1]["status"] == "PENDING"
+    assert rows[1]["decision"] is None
+    assert rows[1]["situation"] == "LOCAL_ABSENT"
+
+
+def test_330_side_inversion_never_reuses_decision(
+    tmp_path, monkeypatch, capsys
+):
+    """D41=B : une inversion de cote n'est jamais une situation
+    fonctionnelle identique ; aucune decision n'est reappliquee."""
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    arbitration = sole_arbitration(env)
+    decide(env, arbitration["arbitration_id"], "ACCEPT_GAP")
+
+    # Disparition bilaterale : acceptation automatique, la decision
+    # ACCEPT_GAP devient obsolete.
+    remove_remote_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    rows = arbitration_rows(env)
+    assert len(rows) == 2
+    assert rows[0]["status"] == "OBSOLETE"
+    assert rows[0]["decision"] == "ACCEPT_GAP"
+    assert rows[1]["status"] == "DECIDED"
+    assert rows[1]["decision"] == "ACCEPT_DISAPPEARANCE"
+    assert rows[1]["decided_by"] == heritage_absence.AUTO_DECIDED_BY
+
+    # Reapparition locale : la situation devient AMAZON_ABSENT, un
+    # nouvel arbitrage est ouvert, aucune decision reutilisee.
+    restore_local_content(env, "c1.jpg")
+    publish_env(env, capsys)
+    rows = arbitration_rows(env)
+    assert len(rows) == 3
+    assert rows[1]["status"] == "OBSOLETE"
+    assert rows[2]["status"] == "PENDING"
+    assert rows[2]["decision"] is None
+    assert rows[2]["situation"] == "AMAZON_ABSENT"
+
+
+def test_331_bilateral_absence_after_accept_gap_auto_accepted(
+    tmp_path, monkeypatch, capsys
+):
+    """D41=B : le passage en disparition bilaterale qualifiee apres
+    ACCEPT_GAP produit la decision automatique ACCEPT_DISAPPEARANCE,
+    l'ancienne decision obsoletee."""
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    arbitration = sole_arbitration(env)
+    decide(env, arbitration["arbitration_id"], "ACCEPT_GAP")
+
+    remove_remote_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    rows = arbitration_rows(env)
+    assert len(rows) == 2
+    assert rows[0]["status"] == "OBSOLETE"
+    assert rows[0]["decision"] == "ACCEPT_GAP"
+    auto = rows[1]
+    assert auto["status"] == "DECIDED"
+    assert auto["situation"] == "BOTH_ABSENT"
+    assert auto["decision"] == "ACCEPT_DISAPPEARANCE"
+    assert auto["decided_by"] == heritage_absence.AUTO_DECIDED_BY
+    assert auto["decided_at"] is not None
+
+
+def test_332_renewed_proofs_never_reuse_restore(
+    tmp_path, monkeypatch, capsys
+):
+    """La reutilisation sur la seule base de la situation
+    fonctionnelle est limitee a ACCEPT_GAP : une decision RESTORE
+    renouvelee en preuves obsoletee est remplacee par un nouvel
+    arbitrage en attente."""
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    arbitration = sole_arbitration(env)
+    decide(env, arbitration["arbitration_id"], "RESTORE")
+
+    with closing(sqlite3.connect(env["local"])) as db:
+        db.execute(LOCAL_ABSENCE_DDL)
+        scan_id, _, _ = insert_scan_generation(db, qualified=(1, 0))
+        db.commit()
+    add_raw_local_evidence(
+        env, scan_id, str(env["photos"] / "c1.jpg"),
+        env["md5"]["c1.jpg"], len(FILES["c1.jpg"]),
+    )
+
+    publish_env(env, capsys)
+    stats = latest_stats(env)
+    assert stats["arbitrations"] == {
+        "opened": 1, "reused": 0, "obsolete": 1,
+    }
+    rows = arbitration_rows(env)
+    assert len(rows) == 2
+    assert rows[0]["status"] == "OBSOLETE"
+    assert rows[0]["decision"] == "RESTORE"
+    assert rows[1]["status"] == "PENDING"
+    assert rows[1]["decision"] is None
+    assert rows[1]["situation"] == "LOCAL_ABSENT"
+
+
+def test_333_uncertain_state_keeps_accept_gap_decision(
+    tmp_path, monkeypatch, capsys
+):
+    """D41=B : une observation UNKNOWN ne rend pas a elle seule une
+    decision ACCEPT_GAP obsolete. La decision conservee n'est pas
+    reappliquee pendant l'incertitude ; le retour a la meme
+    disparition qualifiee reutilise le meme arbitrage, sans aucune
+    nouvelle sollicitation utilisateur."""
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    arbitration = sole_arbitration(env)
+    assert arbitration["situation"] == "LOCAL_ABSENT"
+    decide(env, arbitration["arbitration_id"], "ACCEPT_GAP")
+    c1_id = arbitration["content_id"]
+
+    # Passage en etat incertain : l'emplacement local n'est plus
+    # observe et n'est pas qualifie absent. La decision memorisee
+    # est conservee, sans evenement d'arbitrage.
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        db.execute(
+            "UPDATE locations SET observed_state='UNKNOWN'"
+            " WHERE content_id=? AND backend='LOCAL'",
+            (c1_id,),
+        )
+        db.commit()
+
+    publish_env(env, capsys, outcome="NO_CHANGE")
+    stats = latest_stats(env)
+    assert stats["arbitrations"] == {
+        "opened": 0, "reused": 0, "obsolete": 0,
+    }
+    rows = arbitration_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["arbitration_id"] == arbitration["arbitration_id"]
+    assert rows[0]["status"] == "DECIDED"
+    assert rows[0]["decision"] == "ACCEPT_GAP"
+    # L'incertitude ne confirme ni la disparition ni une reapparition.
+    assert len(events_of_type(env, "ARBITRATION_OPENED")) == 1
+    assert len(events_of_type(env, "ARBITRATION_DECIDED")) == 1
+    assert events_of_type(env, "ARBITRATION_OBSOLETE") == []
+
+    # Retour a la meme disparition qualifiee : la decision initiale
+    # est reutilisee, sans nouvel arbitrage ni nouvelle
+    # sollicitation utilisateur.
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        db.execute(
+            "UPDATE locations SET observed_state='ABSENT'"
+            " WHERE content_id=? AND backend='LOCAL'",
+            (c1_id,),
+        )
+        db.commit()
+
+    publish_env(env, capsys, outcome="NO_CHANGE")
+    stats = latest_stats(env)
+    assert stats["arbitrations"] == {
+        "opened": 0, "reused": 1, "obsolete": 0,
+    }
+    rows = arbitration_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["arbitration_id"] == arbitration["arbitration_id"]
+    assert rows[0]["status"] == "DECIDED"
+    assert rows[0]["decision"] == "ACCEPT_GAP"
+    assert len(events_of_type(env, "ARBITRATION_OPENED")) == 1
+    assert len(events_of_type(env, "ARBITRATION_DECIDED")) == 1
+    assert events_of_type(env, "ARBITRATION_OBSOLETE") == []
+    # Keeper intact des deux cotes.
+    assert all(
+        row["observed_state"] == "PRESENT"
+        for row in location_rows(env, env["md5"][KEEPER])
+    )

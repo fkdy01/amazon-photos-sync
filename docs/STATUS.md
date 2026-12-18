@@ -178,3 +178,46 @@ V0.1 : industrialisation du connecteur Amazon.
   profondeur de 8, protections existantes conservees.
 - Tests : tests/test_decide_arbitrations_console.py (bases
   synthetiques temporaires uniquement).
+
+## L6-05-M01 - Arbitrages patrimoniaux au plan de synchronisation
+
+- plan_generator.py : le rapprochement accepte un mapping
+  identite -> decision d'arbitrage deja filtre par l'appelant
+  (build_plan arbitrations=None = comportement strictement
+  historique). Priorites finales : protections absolues
+  (REVIEW_DELETION, REVIEW_INVALID_CONTENT), COMMON, contradictions
+  de journaux (REVIEW_UPLOAD), puis decisions applicables :
+  RESTORE (D42=A) transforme la revue de disparition unilaterale en
+  transfert (LOCAL_ABSENT -> DOWNLOAD, AMAZON_ABSENT -> UPLOAD) ;
+  ACCEPT_GAP (D40=A) acte l'ecart (ACCEPTED_GAP) ;
+  ACCEPT_DISAPPEARANCE (D41=B) acte la disparition bilaterale
+  qualifiee (ACCEPTED_DISAPPEARANCE), sans restauration.
+- Nouvelles actions ACCEPTED_GAP et ACCEPTED_DISAPPEARANCE :
+  comptabilisees dans compteurs, volumes et total, exclues du CSV
+  (CSV_EXCLUDED = COMMON + ces deux actions).
+- heritage_absence.py (D41=B) : une decision DECIDED ACCEPT_GAP est
+  reutilisee des que la situation fonctionnelle (situation + cotes
+  present/absent) est identique, memes si les preuves qualifiees
+  sont renouvelees ; reapparition -> obsolescence, inversion de
+  cote -> nouvel arbitrage, passage en BOTH_ABSENT -> acceptation
+  automatique. L'etat incertain (UNKNOWN) n'obsolete pas a lui seul
+  une decision ACCEPT_GAP dont aucun cote disparu enregistre n'est
+  reapparu ; la decision conservee n'est appliquee au plan qu'a une
+  situation patrimoniale qualifiee. Les autres decisions ne sont
+  jamais reutilisees sur la seule base de la situation fonctionnelle.
+- plan_sync_console.py : charge les arbitrages DECIDED applicables
+  (applicabilite determinee par le cote de la decision enregistree
+  confronte a l'observation courante, ligne la plus recente par
+  identite faisant foi) ; REQUEST_DELETION n'est
+  jamais transmis (circuit REVIEW_DELETION seul competent) ;
+  table arbitrations absente = aucun arbitrage ; base illisible =
+  PLAN_HERITAGE_INCONSISTENT. Contrat terminal inchange (version
+  1, commande uv run python -u src/plan_sync_console.py sans
+  argument, meme liste fermee d'erreurs) ; interface_contracts.json
+  declare PLAN_SYNC: 1.
+- Empreinte metier version 3 : la collection triee "arbitrations"
+  (md5, size, decision) rejoint le payload canonique, independante
+  des preuves qualifiees ; verifiable cote console.
+- Tests : tests/test_plan_sync_console.py (gen 037-039, console
+  037-044) et tests/test_heritage_absence.py (328-332), fixtures
+  synthetiques temporaires uniquement.

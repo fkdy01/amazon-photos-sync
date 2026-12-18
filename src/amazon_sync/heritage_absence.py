@@ -823,6 +823,50 @@ def _cancel_linked_requests(store, content_id, arbitration_id):
         )
 
 
+def _same_functional_situation(stored_json, situation, present, absent):
+    """True si la situation fonctionnelle memorisee correspond.
+
+    Comparaison de la situation et des cotes present/absent ; les
+    preuves qualifiees ne participent pas (elles peuvent etre
+    renouvelees sans changer la realite fonctionnelle).
+    """
+    try:
+        stored = json.loads(stored_json)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(stored, dict):
+        return False
+    return (
+        stored.get("situation") == situation
+        and sorted(stored.get("present") or []) == sorted(present)
+        and sorted(stored.get("absent") or []) == sorted(absent)
+    )
+
+
+def _decision_sides(stored_json):
+    """Cotes disparus enonces par la situation memorisee.
+
+    Retourne l'ensemble des cotes ou la decision a ete enregistree
+    (LOCAL_ABSENT -> LOCAL, AMAZON_ABSENT -> AMAZON, BOTH_ABSENT ->
+    les deux cotes), ou None si la situation memorisee est
+    illisible.
+    """
+    try:
+        stored = json.loads(stored_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(stored, dict):
+        return None
+    situation = stored.get("situation")
+    if situation == "LOCAL_ABSENT":
+        return {"LOCAL"}
+    if situation == "AMAZON_ABSENT":
+        return {"AMAZON"}
+    if situation == "BOTH_ABSENT":
+        return {"LOCAL", "AMAZON"}
+    return None
+
+
 def _reconcile_arbitrations(
     store,
     cache,
@@ -836,7 +880,14 @@ def _reconcile_arbitrations(
     portant un arbitrage non obsolete sont touches ; les autres
     contenus ne sont jamais bloques ni modifies. Une decision
     memorisee n'est reutilisee que si la situation (presence +
-    preuves) est strictement inchangee.
+    preuves) est strictement inchangee. Exception D41=B : une
+    decision ACCEPT_GAP est reutilisee des que la situation
+    fonctionnelle (situation + cotes present/absent) est identique,
+    memes si les preuves qualifiees ont ete renouvelees.
+    Une decision ACCEPT_GAP memorisee n'est pas obsoletsee par la
+    seule incertitude (etat UNKNOWN) tant qu'aucun de ses cotes
+    disparus enregistres n'est reapparu ; une reapparition
+    confirmee l'obsolette toujours.
     """
     db = store.db
     targets = set(affected)
@@ -859,7 +910,7 @@ def _reconcile_arbitrations(
         situation = _situation(present, absent, uncertain)
         rows = db.execute(
             "SELECT arbitration_id, situation_key, status,"
-            " decision, decided_by"
+            " decision, decided_by, situation_json"
             " FROM arbitrations"
             " WHERE content_id=? AND status != 'OBSOLETE'"
             " ORDER BY arbitration_id",
@@ -891,8 +942,23 @@ def _reconcile_arbitrations(
             detail["obsolete"] += 1
 
         if situation is None:
+            # Disparition non qualifiee ou etat incertain : les
+            # decisions memorisees sont obsolettees, sauf une
+            # decision ACCEPT_GAP dont aucun cote disparu
+            # enregistre n'est reapparu (D41=B). L'incertitude
+            # n'est jamais une reapparition confirmee ; la
+            # decision conservee n'est reappliquee qu'au retour
+            # d'une situation qualifiee.
+            retained = set()
             for row in rows:
-                obsolete(row)
+                if row[2] != "DECIDED" or row[3] != "ACCEPT_GAP":
+                    continue
+                sides = _decision_sides(row[5])
+                if sides is not None and sides.isdisjoint(present):
+                    retained.add(row[0])
+            for row in rows:
+                if row[0] not in retained:
+                    obsolete(row)
             continue
 
         payload = {
@@ -971,6 +1037,23 @@ def _reconcile_arbitrations(
             # decision memorisee reusee, aucune nouvelle sollicitation.
             for row in rows:
                 if row[0] != match[0]:
+                    obsolete(row)
+            detail["reused"] += 1
+            continue
+        # D41=B : preuves renouvelees mais realite fonctionnelle
+        # identique. Une decision ACCEPT_GAP deja prise reste en
+        # vigueur ; aucune decision des autres types n'est reutilisee
+        # sur la seule base de la situation fonctionnelle.
+        functional = next(
+            (row for row in rows
+             if row[2] == "DECIDED" and row[3] == "ACCEPT_GAP"
+             and _same_functional_situation(
+                 row[5], situation, present, absent)),
+            None,
+        )
+        if functional is not None:
+            for row in rows:
+                if row[0] != functional[0]:
                     obsolete(row)
             detail["reused"] += 1
             continue

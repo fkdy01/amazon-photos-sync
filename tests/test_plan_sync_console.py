@@ -25,6 +25,7 @@ import plan_sync_console as console
 
 from amazon_sync.download_manager import execution_lock
 from amazon_sync.heritage_store import HeritageStore
+from amazon_sync import heritage_absence
 from amazon_sync.local_inventory import LocalInventoryManager
 from amazon_sync.physical_inventory import PhysicalInventoryAdapter
 from amazon_sync import plan_generator
@@ -260,6 +261,71 @@ def insert_proof(env, stats=_DEFAULT_STATS, finished_at=None):
 def seed_proof(env):
     """Derniere preuve refresh_history probante complete."""
     insert_proof(env)
+
+
+def simulate_local_absence(env, filename):
+    """Disparition unilaterale locale : fichier retire, inventaire
+    mis a jour, nouvelle generation COMPLETE sans compteurs
+    qualifies."""
+    path = env["photos"] / filename
+    path.unlink()
+    with closing(sqlite3.connect(env["local"])) as db:
+        db.execute(
+            "DELETE FROM assets WHERE path=?", (str(path),)
+        )
+        count = db.execute(
+            "SELECT COUNT(*) FROM assets"
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO scan_history (started_at, finished_at,"
+            " status, scan_limit, cleanup_requested,"
+            " qualified_for_absence, stats_json, error_message)"
+            " VALUES (?, ?, 'COMPLETE', NULL, 0, 0, ?, NULL)",
+            (
+                iso_now(), iso_now(),
+                json.dumps({
+                    "processed": count, "unseen_assets": 0,
+                    "errors": 0, "cache_errors": 0,
+                }),
+            ),
+        )
+        db.commit()
+
+
+def remove_remote_asset(env, filename):
+    with closing(sqlite3.connect(env["amazon"])) as db:
+        db.execute(
+            "DELETE FROM assets WHERE filename=?", (filename,)
+        )
+        db.commit()
+
+
+def insert_arbitration(env, filename, decision,
+                       situation="LOCAL_ABSENT",
+                       decided_by="testeur"):
+    """Ligne arbitrations DECIDED de fixture, applicable au plan.
+
+    situation est le cote disparu enregistre avec la decision ;
+    decided_by vaut 'testeur' par defaut, ou
+    heritage_absence.AUTO_DECIDED_BY pour une decision
+    automatique (acceptation bilaterale, D41=B).
+    """
+    md5 = env["md5"][filename].lower()
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        heritage_absence.ensure_schema(db)
+        db.execute(
+            "INSERT INTO arbitrations (content_id, situation,"
+            " situation_key, situation_json, status, decision,"
+            " opened_at, decided_at, decided_by)"
+            " SELECT content_id, ?, ?, '{}', 'DECIDED', ?, ?, ?, ?"
+            " FROM contents WHERE lower(md5)=?",
+            (
+                situation, f"fixture-key-{situation}", decision,
+                iso_now(), iso_now(), decided_by, md5,
+            ),
+        )
+        assert db.execute("SELECT changes()").fetchone()[0] == 1
+        db.commit()
 
 
 UPLOAD_DDL = """
@@ -721,6 +787,187 @@ def test_gen_010_qualified_falls_back_without_journal():
         qualified_journals=True,
     )
     assert result["entries"][0]["action"] == "REVIEW_MISSING_LOCAL"
+
+
+def test_gen_037_restore_arbitration():
+    """D42=A : RESTORE transforme la revue de disparition
+    unilaterale en transfert, sans jamais contourner les
+    protections absolues ni une contradiction de journaux."""
+    a = ("a" * 32, 10)
+    remote_a = {
+        "md5": "A" * 32, "size": 10, "amazon_id": "am-1",
+        "filename": "a.jpg", "capture_date": None,
+    }
+    local_a = lrow("/p/a.jpg", "a.jpg", "A" * 32, 10)
+    # Disparition locale avec decision RESTORE : DOWNLOAD.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a}, {a: hrow("A" * 32, 10)},
+        arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "DOWNLOAD"
+    # Disparition Amazon avec decision RESTORE : UPLOAD.
+    result = plan_generator.build_plan(
+        {a: local_a}, {}, {a: hrow("A" * 32, 10)},
+        arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "UPLOAD"
+    # Aucune decision : comportements historiques inchanges.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a},
+        {a: hrow("A" * 32, 10, known_local=True)},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_MISSING_LOCAL"
+    # Une decision non transmissible (REQUEST_DELETION n'atteint
+    # jamais le generateur via la console) laisse la regle
+    # historique s'appliquer.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a},
+        {a: hrow("A" * 32, 10, known_local=True)},
+        arbitrations={a: "REQUEST_DELETION"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_MISSING_LOCAL"
+    # Le RESTORE ne contourne jamais une protection absolue.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a},
+        {a: hrow("A" * 32, 10, desired_state="DELETE")},
+        arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_DELETION"
+    zero = ("z" * 32, 0)
+    result = plan_generator.build_plan(
+        {}, {zero: {
+            "md5": "Z" * 32, "size": 0, "amazon_id": "am-z",
+            "filename": "z.jpg", "capture_date": None,
+        }},
+        {zero: hrow("Z" * 32, 0)},
+        arbitrations={zero: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_INVALID_CONTENT"
+    # Contradiction de journaux confirmes : REVIEW_UPLOAD preserve.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a}, {a: hrow("A" * 32, 10)},
+        main_uploads={a: urow("A" * 32, 10, "DONE", "am-1")},
+        pilot_uploads={a: urow("A" * 32, 10, "DONE", "am-2")},
+        qualified_journals=True,
+        arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_UPLOAD"
+    # Journal confirme attestant l'historique local + RESTORE :
+    # la revue REVIEW_MISSING_LOCAL devient DOWNLOAD.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a}, {a: hrow("A" * 32, 10)},
+        main_uploads={a: urow("A" * 32, 10, "DONE", None)},
+        qualified_journals=True,
+        arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "DOWNLOAD"
+    # Identite hors perimetre photographique : RESTORE ne contourne
+    # jamais REVIEW_FORMAT, meme avec journal confirme.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a}, {a: hrow("A" * 32, 10)},
+        local_other={a},
+        main_uploads={a: urow("A" * 32, 10, "DONE", None)},
+        qualified_journals=True,
+        arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_MISSING_LOCAL"
+    # Mode historique : le RESTORE ne change pas la regle pilote.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a}, {a: hrow("A" * 32, 10)},
+        pilot_uploads={a: urow("A" * 32, 10, "DONE", "am-1")},
+        review_invalid_content=False,
+        arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "REINDEX_UPLOAD_PILOT"
+
+
+def test_gen_038_accept_gap_arbitration():
+    """D40=A : ACCEPT_GAP acte l'ecart unilaterale ; action
+    comptabilisee, jamais ecrite dans les entrees CSV."""
+    a = ("a" * 32, 10)
+    remote_a = {
+        "md5": "A" * 32, "size": 10, "amazon_id": "am-1",
+        "filename": "a.jpg", "capture_date": None,
+    }
+    local_a = lrow("/p/a.jpg", "a.jpg", "A" * 32, 10)
+    for local, remote in (
+        ({}, {a: remote_a}),
+        ({a: local_a}, {}),
+    ):
+        result = plan_generator.build_plan(
+            local, remote, {a: hrow("A" * 32, 10)},
+            arbitrations={a: "ACCEPT_GAP"},
+        )
+        assert result["entries"] == []
+        assert result["counts"]["ACCEPTED_GAP"] == 1
+        assert result["volumes"]["ACCEPTED_GAP"] == 10
+        assert result["total"] == 1
+    # Disparition bilaterale : ACCEPT_GAP n'a aucun effet, la revue
+    # historique reste.
+    result = plan_generator.build_plan(
+        {}, {}, {a: hrow("A" * 32, 10, known_local=True,
+                         known_amazon=True)},
+        arbitrations={a: "ACCEPT_GAP"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_MISSING_BOTH"
+    # Le ACCEPT_GAP ne contourne pas les protections absolues.
+    result = plan_generator.build_plan(
+        {}, {a: remote_a},
+        {a: hrow("A" * 32, 10, pending_deletion=True)},
+        arbitrations={a: "ACCEPT_GAP"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_DELETION"
+
+
+def test_gen_039_accept_disappearance_and_fingerprint():
+    """D41=B : la disparition bilaterale acceptee est comptabilisee
+    sans entree CSV ; l'empreinte metier inclut les arbitrages."""
+    a = ("a" * 32, 10)
+    history = {a: hrow("A" * 32, 10, known_local=True,
+                       known_amazon=True)}
+    result = plan_generator.build_plan(
+        {}, {}, history, arbitrations={a: "ACCEPT_DISAPPEARANCE"},
+    )
+    assert result["entries"] == []
+    assert result["counts"]["ACCEPTED_DISAPPEARANCE"] == 1
+    assert result["volumes"]["ACCEPTED_DISAPPEARANCE"] == 10
+    # Sans decision : revue historique inchangee.
+    result = plan_generator.build_plan({}, {}, history)
+    assert result["entries"][0]["action"] == "REVIEW_MISSING_BOTH"
+    # RESTORE sans disparition unilaterale : aucun effet.
+    result = plan_generator.build_plan(
+        {}, {}, history, arbitrations={a: "RESTORE"},
+    )
+    assert result["entries"][0]["action"] == "REVIEW_MISSING_BOTH"
+    # COMMON avec une decision applicable : toujours COMMON.
+    b = ("b" * 32, 20)
+    result = plan_generator.build_plan(
+        {b: lrow("/p/b.jpg", "b.jpg", "B" * 32, 20)},
+        {b: {"md5": "B" * 32, "size": 20, "amazon_id": "am-b",
+             "filename": "b.jpg", "capture_date": None}},
+        {b: hrow("B" * 32, 20, known_local=True,
+                 known_amazon=True)},
+        arbitrations={b: "ACCEPT_GAP"},
+    )
+    assert result["entries"] == []
+    assert result["counts"]["COMMON"] == 1
+    # Empreinte : les arbitrages participent, les preuves non.
+    kwargs = {"heritage": [], "scope": {"root": "/disk"}}
+    base = plan_generator.business_fingerprint(
+        [], [], [], [], **kwargs
+    )
+    assert base != plan_generator.business_fingerprint(
+        [], [], [], [],
+        arbitrations=[("a" * 32, 10, "RESTORE")], **kwargs
+    )
+    assert plan_generator.business_fingerprint(
+        [], [], [], [], arbitrations=[("a" * 32, 10, "RESTORE")],
+        **kwargs
+    ) == plan_generator.business_fingerprint(
+        [], [], [], [], arbitrations=[("a" * 32, 10, "RESTORE")],
+        **kwargs
+    )
+    assert plan_generator.BUSINESS_FINGERPRINT_VERSION == 3
 
 
 # ------------------------------------------------------------------
@@ -1526,3 +1773,313 @@ def test_console_036_sources_expire_during_pointer_write(
         child for child in (env["data"] / "sync-plans").iterdir()
         if child.name.startswith(".current-")
     ]
+
+
+# ------------------------------------------------------------------
+# Console : arbitrages patrimoniaux decides (L6-05-M01).
+# ------------------------------------------------------------------
+
+def test_console_037_restore_local_absence_publishes_download(
+    tmp_path, monkeypatch, capsys
+):
+    """D42=A : RESTORE transforme la disparition unilaterale locale
+    en DOWNLOAD publie dans le plan."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg", "b.jpg"))
+    simulate_local_absence(env, "b.jpg")
+    insert_arbitration(env, "b.jpg", "RESTORE")
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"]["COMMON"] == 1
+    assert report["actions"]["DOWNLOAD"] == 1
+    assert report["row_count"] == 1
+    assert report["volumes_octets"]["DOWNLOAD"] == (
+        (env["photos"] / "a.jpg").stat().st_size
+    )
+    _, manifest, csv_bytes = read_publication(env, report)
+    assert manifest["actions"]["DOWNLOAD"] == 1
+    rows = list(csv.reader(
+        io.StringIO(csv_bytes.decode("utf-8")), delimiter=";"
+    ))
+    assert [row[0] for row in rows[1:]] == ["DOWNLOAD"]
+    assert rows[1][1] == env["md5"]["b.jpg"].lower()
+
+
+def test_console_038_accept_gap_counted_without_csv_row(
+    tmp_path, monkeypatch, capsys
+):
+    """D40=A : ACCEPT_GAP est comptabilise dans la synthese, jamais
+    ecrit dans le CSV ; l'empreinte metier depend de la decision."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg", "b.jpg"))
+    simulate_local_absence(env, "b.jpg")
+    insert_arbitration(env, "b.jpg", "ACCEPT_GAP")
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"]["COMMON"] == 1
+    assert report["actions"]["ACCEPTED_GAP"] == 1
+    assert "REVIEW_MISSING_LOCAL" not in report["actions"]
+    assert report["row_count"] == 0
+    _, manifest, csv_bytes = read_publication(env, report)
+    assert manifest["volumes_octets"]["ACCEPTED_GAP"] == (
+        (env["photos"] / "a.jpg").stat().st_size
+    )
+    rows = list(csv.reader(
+        io.StringIO(csv_bytes.decode("utf-8")), delimiter=";"
+    ))
+    assert rows == [list(plan_generator.PLAN_COLUMNS)]
+    fingerprint = manifest["business_fingerprint"]
+
+    # Retrait de la decision : plan identique par ailleurs, mais
+    # l'empreinte metier change (arbitrages inclus, preuves non).
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        db.execute("DELETE FROM arbitrations")
+        db.commit()
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    _, manifest, _ = read_publication(env, report)
+    assert manifest["business_fingerprint"] != fingerprint
+    assert manifest["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_LOCAL": 1,
+    }
+
+
+def test_console_039_without_arbitration_parity(
+    tmp_path, monkeypatch, capsys
+):
+    """Parite : sans decision, la disparition unilaterale locale
+    reste REVIEW_MISSING_LOCAL, comportement historique."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg", "b.jpg"))
+    simulate_local_absence(env, "b.jpg")
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_LOCAL": 1,
+    }
+    assert report["row_count"] == 1
+    _, _, csv_bytes = read_publication(env, report)
+    rows = list(csv.reader(
+        io.StringIO(csv_bytes.decode("utf-8")), delimiter=";"
+    ))
+    assert [row[0] for row in rows[1:]] == ["REVIEW_MISSING_LOCAL"]
+
+
+def test_console_040_restore_amazon_absence_publishes_upload(
+    tmp_path, monkeypatch, capsys
+):
+    """D42=A : RESTORE sur une disparition unilaterale Amazon
+    produit UPLOAD ; sans decision, REVIEW_MISSING_AMAZON reste."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg", "b.jpg"))
+    remove_remote_asset(env, "b.jpg")
+    publish_remote(env)
+    insert_arbitration(
+        env, "b.jpg", "RESTORE", situation="AMAZON_ABSENT"
+    )
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"]["UPLOAD"] == 1
+    assert report["row_count"] == 1
+    _, _, csv_bytes = read_publication(env, report)
+    rows = list(csv.reader(
+        io.StringIO(csv_bytes.decode("utf-8")), delimiter=";"
+    ))
+    assert [row[0] for row in rows[1:]] == ["UPLOAD"]
+
+    # Sans decision : la revue historique est preservee.
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        db.execute("DELETE FROM arbitrations")
+        db.commit()
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_AMAZON": 1,
+    }
+
+
+def test_console_041_disappearance_and_non_applicable_decisions(
+    tmp_path, monkeypatch, capsys
+):
+    """D41=B : la disparition bilaterale acceptee est comptabilisee
+    sans ligne CSV ; REQUEST_DELETION et les decisions non
+    applicables sont ignorees par le generateur."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg",))
+    simulate_local_absence(env, "b.jpg")
+    insert_arbitration(
+        env, "b.jpg", "ACCEPT_DISAPPEARANCE",
+        situation="BOTH_ABSENT",
+        decided_by=heritage_absence.AUTO_DECIDED_BY,
+    )
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "ACCEPTED_DISAPPEARANCE": 1,
+    }
+    assert report["row_count"] == 0
+
+
+def test_console_042_non_applicable_decisions_ignored(
+    tmp_path, monkeypatch, capsys
+):
+    """REQUEST_DELETION n'est jamais transmis au generateur ; une
+    decision portee par un contenu present des deux cotes est
+    ignoree."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg",))
+    simulate_local_absence(env, "b.jpg")
+    insert_arbitration(env, "b.jpg", "REQUEST_DELETION")
+    insert_arbitration(env, "a.jpg", "ACCEPT_GAP")
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_BOTH": 1,
+    }
+    assert report["row_count"] == 1
+
+
+def test_console_043_restore_opposite_side_never_applied(
+    tmp_path, monkeypatch, capsys
+):
+    """Decision RESTORE enregistree pour le cote oppose a la
+    disparition observee : jamais appliquee, la disparition locale
+    reste REVIEW_MISSING_LOCAL, aucun DOWNLOAD."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg", "b.jpg"))
+    simulate_local_absence(env, "b.jpg")
+    insert_arbitration(
+        env, "b.jpg", "RESTORE", situation="AMAZON_ABSENT"
+    )
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_LOCAL": 1,
+    }
+    assert report["row_count"] == 1
+    _, _, csv_bytes = read_publication(env, report)
+    rows = list(csv.reader(
+        io.StringIO(csv_bytes.decode("utf-8")), delimiter=";"
+    ))
+    assert [row[0] for row in rows[1:]] == ["REVIEW_MISSING_LOCAL"]
+
+
+def test_console_044_accept_gap_opposite_side_never_applied(
+    tmp_path, monkeypatch, capsys
+):
+    """Decisions ACCEPT_GAP et RESTORE enregistrees pour le cote
+    oppose a la disparition observee cote Amazon : jamais appliquees,
+    la disparition reste REVIEW_MISSING_AMAZON, aucun ACCEPTED_GAP
+    ni UPLOAD."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg", "b.jpg"))
+    remove_remote_asset(env, "b.jpg")
+    publish_remote(env)
+    insert_arbitration(
+        env, "b.jpg", "ACCEPT_GAP", situation="LOCAL_ABSENT"
+    )
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_AMAZON": 1,
+    }
+    assert report["row_count"] == 1
+
+    # Idem pour RESTORE : aucune restauration transverse.
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        db.execute("DELETE FROM arbitrations")
+        db.commit()
+    insert_arbitration(
+        env, "b.jpg", "RESTORE", situation="LOCAL_ABSENT"
+    )
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_AMAZON": 1,
+    }
+    assert report["row_count"] == 1
+
+
+def test_console_045_decision_not_applied_while_side_uncertain(
+    tmp_path, monkeypatch, capsys
+):
+    """Incertitude patrimoniale (emplacement UNKNOWN) : une decision
+    unilaterale conservee n'est pas appliquee au plan tant que la
+    situation n'est pas qualifiee ; le retour a une disparition
+    qualifiee la reapplique."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg", "b.jpg"))
+    simulate_local_absence(env, "b.jpg")
+    insert_arbitration(env, "b.jpg", "ACCEPT_GAP")
+
+    def set_local_state(state):
+        with closing(sqlite3.connect(env["heritage"])) as db:
+            db.execute(
+                "UPDATE locations SET observed_state=?"
+                " WHERE backend='LOCAL' AND content_id=("
+                " SELECT content_id FROM contents"
+                " WHERE lower(md5)=?)",
+                (state, env["md5"]["b.jpg"].lower()),
+            )
+            db.commit()
+
+    # Emplacement local incertain : la decision conservee n'est pas
+    # appliquee, la disparition reste REVIEW_MISSING_LOCAL.
+    set_local_state("UNKNOWN")
+    seed_proof(env)
+
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_LOCAL": 1,
+    }
+    assert report["row_count"] == 1
+    _, _, csv_bytes = read_publication(env, report)
+    rows = list(csv.reader(
+        io.StringIO(csv_bytes.decode("utf-8")), delimiter=";"
+    ))
+    assert [row[0] for row in rows[1:]] == ["REVIEW_MISSING_LOCAL"]
+
+    # Retour a une disparition qualifiee : la decision est de
+    # nouveau appliquee (ACCEPTED_GAP, hors CSV).
+    set_local_state("ABSENT")
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"]["COMMON"] == 1
+    assert report["actions"]["ACCEPTED_GAP"] == 1
+    assert "REVIEW_MISSING_LOCAL" not in report["actions"]
+    assert report["row_count"] == 0
+
+    # Idem pour RESTORE : aucune restauration pendant l'incertitude.
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        db.execute("DELETE FROM arbitrations")
+        db.commit()
+    insert_arbitration(env, "b.jpg", "RESTORE")
+    set_local_state("UNKNOWN")
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"] == {
+        "COMMON": 1, "REVIEW_MISSING_LOCAL": 1,
+    }
+    assert report["row_count"] == 1
+    set_local_state("ABSENT")
+    code, report, captured = run_console(capsys)
+    assert_terminal(report, captured, code, "OK")
+    assert report["actions"]["DOWNLOAD"] == 1
+    assert report["row_count"] == 1
