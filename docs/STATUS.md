@@ -49,6 +49,10 @@ Les deux projets restent indépendants.
 - HTTP 302 supplementaire pour les images :
   correction du suivi des redirections HTTPS.
 - HTTP 404 sur un fichier : seconde tentative OK.
+- DOWNLOAD_SYNC_PLAN_REFUSED lors de la recette R01 (2026-12-20) : le
+  contrôle des volumes du manifeste itérait sur les comptages
+  (`recount.items()`) au lieu des volumes (`volumes.items()`) ;
+  corrigé dans 441aac9 avec deux tests de non-régression.
 
 ## Scripts disponibles
 
@@ -364,3 +368,45 @@ V0.1 : industrialisation du connecteur Amazon.
   `git diff --check` propre ; aucune modification de
   browser_upload.py / upload_photos.py ; aucun appel Amazon, aucun
   téléchargement réel, aucun commit.
+
+## L6-06 — Qualification réelle et clôture de DOWNLOAD_SYNC (2026-12-20)
+
+Révision de référence : `441aac9` ; console associée : `bad2a90`.
+
+- Qualification automatisée : 718 tests Pytest PASS ;
+  `git diff --check` propre.
+- Qualification réelle du 2026-12-20 :
+  - R01 (job `b2523abe4e8c40a38aa4dddc5b8626d2`) : SUCCEEDED ;
+    1 téléchargement, 1 855 073 octets, 20,2 secondes ; MD5 et taille
+    vérifiés indépendamment sur disque ; classement 2026-12, source
+    EXIF ; journal moteur conforme.
+  - FIX01 : incident initial `DOWNLOAD_SYNC_PLAN_REFUSED`
+    (Manifest volumes inconsistent) sur R01 ; cause : itération sur
+    `recount.items()` au lieu de `volumes.items()` dans
+    `download_sync_console.py::_qualify_manifest` pour le contrôle des
+    volumes du manifeste (un contenu compté à 1 pour un volume de
+    0 octet : REVIEW_INVALID_CONTENT) ; correction d'une ligne publiée
+    dans `441aac9` avec deux tests de non-régression (plan valide
+    mixte DOWNLOAD + REVIEW_INVALID_CONTENT de 0 octet ; refus
+    conservé d'un volume manifeste sous-évalué) ; correctif validé sur
+    données réelles.
+  - R02 (job `c5a76db0351b4ed28e07aafba382ef15`) : SUCCEEDED ;
+    55 sélectionnés, 54 téléchargés, 1 déjà présent ; 70 165 076
+    octets transférés ; 82,3 secondes ; aucun refus, échec ou contenu
+    non traité ; progression réelle, débit, ETA et exclusivité observés
+    dans l'IHM console.
+  - R03 : plan
+    `20261220T210258301198Z-223b2b086358ebef`
+    (digest `223b2b086358ebef9e5f466a74b285919c2fa90b1d51baca47580559dcf2a2c6`)
+    avec DOWNLOAD 0 ; état final : local unique 75 359, Amazon unique
+    75 358, commun 75 358, Amazon only 0, local only 1 (contenu
+    invalide de zéro octet) ; volumes local et Amazon
+    148 369 813 463 octets chacun ; patrimoine 75 366 contenus ;
+    ACCEPTED_DISAPPEARANCE 7, REVIEW_INVALID_CONTENT 1 ; convergence
+    affichée 100 %, valeur exacte 99,99867 % ; aucune suppression
+    réalisée ; inventaires non qualifiés pour les absences.
+- Arbitrages D52=A, D53=A, D54=A et D55=A appliqués et inchangés ;
+  aucune suppression réelle (interdite hors L8 qualifié).
+- Point non bloquant côté moteur : précision des diagnostics de refus.
+- Reprise suivante : synchronisation montante réelle (L6-07) — contrat
+  à définir par revue humaine avant tout développement ; non engagé.
