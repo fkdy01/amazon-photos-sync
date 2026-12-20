@@ -4,6 +4,7 @@ from .inventory_manager import InventoryManager, now
 from .full_inventory import FullInventoryManager
 from .staging_validator import validate_checkpoint
 from .exceptions import ProtocolError
+from .progress import notify_progress
 
 
 class RemoteRevalidator:
@@ -14,7 +15,7 @@ class RemoteRevalidator:
         self.db = db
         self.delay = delay
 
-    def validate(self, order_independent=False):
+    def validate(self, order_independent=False, *, on_progress=None):
 
         started_at = now()
         started = time.monotonic()
@@ -154,6 +155,8 @@ class RemoteRevalidator:
                     )
 
             validated_pages += 1
+
+            notify_progress(on_progress, len(seen), report["assets"])
 
             print(
                 f"Pages={validated_pages}/{len(pages)} "

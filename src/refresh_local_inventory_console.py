@@ -9,6 +9,14 @@ de l'inventaire local (data/local.db), puis contrat terminal strict :
   assainis (collection, qualification, publication), sans chemins,
   secrets ni logs bruts.
 
+M01 : la progression reelle du scan est transmise par des
+evenements intermediaires de statut "progress" (champs phase,
+status, processed, total=null sans scan supplementaire, plus les
+compteurs locaux cached, hashed, errors), cadences a environ
+5 secondes et bornes par une reserve de budget garantie aux
+evenements de fin de phase. La progression n'est jamais une preuve
+de qualification et ne modifie aucun resultat terminal.
+
 Flux : preconditions, verrou data/local.lock, sauvegarde coherent via
 l'API SQLite Backup, scan complet sur une base de travail derivee de
 cette sauvegarde (cleanup=False), qualification stricte, puis
@@ -92,6 +100,7 @@ from pathlib import Path
 from amazon_sync.download_manager import execution_lock
 from amazon_sync.local_inventory import LocalInventoryManager, fingerprint
 from amazon_sync.physical_inventory import PhysicalInventoryAdapter
+from amazon_sync.progress import PROGRESS_RESERVE_BYTES, ProgressGate
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -330,13 +339,21 @@ class _Progress:
 
     """Evenements de phase JSON, bornes et assainis, sur stderr."""
 
-    def __init__(self, stream=None):
+    def __init__(self, stream=None, gate=None):
         self.stream = sys.stderr if stream is None else stream
+        self.gate = ProgressGate() if gate is None else gate
         self.written = 0
         self.open_phase = None
 
     def emit(self, phase, status, **counters):
         event = {"phase": phase, "status": status, **counters}
+        if status == "progress":
+            # Cadence : environ une emission toutes les 5 secondes,
+            # jamais sans progression effective ; le budget reserve
+            # preserve les evenements de fin de phase.
+            if self.gate.allow():
+                self._write(event, PROGRESS_RESERVE_BYTES)
+            return
         if status == "started":
             self.open_phase = phase
         elif status == "ok":
@@ -351,7 +368,7 @@ class _Progress:
             })
             self.open_phase = None
 
-    def _write(self, event):
+    def _write(self, event, reserve=0):
         line = json.dumps(
             event,
             ensure_ascii=True,
@@ -359,7 +376,7 @@ class _Progress:
             separators=(",", ":"),
         ) + "\n"
         size = len(line.encode("utf-8"))
-        if self.written + size > STDERR_LIMIT_BYTES:
+        if self.written + size > STDERR_LIMIT_BYTES - reserve:
             return
         try:
             self.stream.write(line)
@@ -1060,7 +1077,15 @@ def refresh(data, config_path, emit):
                 )) as source:
                     source.backup(seed)
             with LocalInventoryManager(adapter, working_path) as manager:
-                result = manager.run()
+                result = manager.run(
+                    on_progress=lambda processed, total, **counters:
+                        emit(
+                            "collection", "progress",
+                            processed=processed,
+                            total=total,
+                            **counters,
+                        )
+                )
             emit("collection", "ok",
                  observed=result["processed"],
                  cached=result["cached"],

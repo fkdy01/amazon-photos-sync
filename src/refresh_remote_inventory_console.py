@@ -11,6 +11,14 @@ publication effective), puis produit un contrat terminal strict :
   (collection, qualification, publication), sans chemins, secrets,
   identifiants Amazon ni logs bruts.
 
+M01 : la progression reelle de la collecte et de la qualification
+est transmise par des evenements intermediaires de statut
+"progress" (champs phase, status, processed, total ; total=null si
+inconnu), cadences a environ 5 secondes et bornes par une reserve
+de budget garantie aux evenements de fin de phase. La progression
+n'est jamais une preuve de qualification ou de reussite et ne
+modifie aucun resultat terminal.
+
 Aucun retry automatique ; retry_after_seconds n'est jamais invente.
 En cas d'incertitude sur une publication eventuellement commitée,
 ENGINE_RESULT_UNKNOWN est retourne sans prétendre qu'aucune
@@ -48,6 +56,7 @@ from datetime import datetime, timezone
 
 import refresh_remote_inventory as engine
 
+from amazon_sync.progress import PROGRESS_RESERVE_BYTES, ProgressGate
 from amazon_sync.exceptions import (
     AuthenticationError,
     ProtocolError,
@@ -246,8 +255,9 @@ class _Progress:
 
     """Evenements de phase JSON, bornes et assainis, sur stderr."""
 
-    def __init__(self, stream=None):
+    def __init__(self, stream=None, gate=None):
         self.stream = sys.stderr if stream is None else stream
+        self.gate = ProgressGate() if gate is None else gate
         self.written = 0
         self.started = set()
         self.completed = set()
@@ -271,6 +281,13 @@ class _Progress:
     def emit(self, event):
         phase = event.get("phase")
         status = event.get("status")
+        if status == "progress":
+            # Cadence : environ une emission toutes les 5 secondes,
+            # jamais sans progression effective ; le budget reserve
+            # preserve les evenements de fin de phase.
+            if self.gate.allow():
+                self._write(event, PROGRESS_RESERVE_BYTES)
+            return
         if status == "started":
             self.started.add(phase)
             self.open_phase = phase
@@ -298,7 +315,7 @@ class _Progress:
             self._write(event)
             self.open_phase = None
 
-    def _write(self, event):
+    def _write(self, event, reserve=0):
         line = json.dumps(
             event,
             ensure_ascii=True,
@@ -306,7 +323,7 @@ class _Progress:
             separators=(",", ":"),
         ) + "\n"
         size = len(line.encode("utf-8"))
-        if self.written + size > STDERR_LIMIT_BYTES:
+        if self.written + size > STDERR_LIMIT_BYTES - reserve:
             return
         try:
             self.stream.write(line)

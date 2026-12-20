@@ -221,3 +221,34 @@ V0.1 : industrialisation du connecteur Amazon.
 - Tests : tests/test_plan_sync_console.py (gen 037-039, console
   037-044) et tests/test_heritage_absence.py (328-332), fixtures
   synthetiques temporaires uniquement.
+
+## M01 — Progression réelle des opérations moteur (2026-12-20)
+
+- Canal JSONL stderr de REMOTE_REFRESH et LOCAL_REFRESH : nouveaux
+  événements intermédiaires `{"phase", "status": "progress",
+  "processed", "total"}` ; `total=null` lorsque le total est inconnu
+  (scan local : aucun scan supplémentaire n'est lancé pour l'obtenir).
+  Compteurs locaux additionnels : `cached`, `hashed`, `errors`.
+- Compteurs réels réutilisés après traitement effectif des objets :
+  collecte distante (`FullInventoryManager.run`, y compris la
+  validation de reprise), qualification distante
+  (`RemoteRevalidator.validate` via `qualify`, total connu) et scan
+  local (`LocalInventoryManager.run`).
+- Cadence : environ une émission toutes les 5 secondes
+  (`amazon_sync/progress.py`, `ProgressGate`) ; la première
+  progression observée ancre la fenêtre sans émission, donc un
+  traitement rapide n'émet aucun événement intermédiaire.
+- Budget : limite cumulée de 64 Kio toujours garantie ; une réserve
+  de 2048 octets (`PROGRESS_RESERVE_BYTES`) est réservée aux
+  événements de fin de phase (`started`/`ok`/`failed`).
+- Non-régression : callbacks optionnels (`on_progress`) et non
+  bloquants ; appelants historiques inchangés ; aucune progression
+  n'est une preuve de qualification ou de réussite ; résultats
+  terminaux et contrats (version 1) inchangés.
+- B1 (post-revue) : isolation des exceptions des callbacks de
+  progression via le helper mutualisé `notify_progress`
+  (`amazon_sync/progress.py`) ; une exception levée par le callback
+  facultatif est capturée et n'interrompt pas le traitement métier,
+  sans jamais masquer une exception métier.
+- Tests : `tests/test_progress.py` (données synthétiques
+  uniquement ; 19 tests dont 6 pour l'isolation B1).

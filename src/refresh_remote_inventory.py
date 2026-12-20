@@ -31,6 +31,9 @@ def refresh(staging, headed=False, execute=False, *, on_event=None,
         if on_event is not None:
             on_event({"phase": phase, "status": status, **counters})
 
+    def progress(phase, processed, total):
+        emit(phase, "progress", processed=processed, total=total)
+
     os.umask(0o077)
     anchor_path = DATA / "account-identity.json"
     history_path = DATA / "qualification-attempts.db"
@@ -53,7 +56,10 @@ def refresh(staging, headed=False, execute=False, *, on_event=None,
                     IdentityBoundClient(client, identity), staging,
                     page_size=page_size, delay=1,
                 ) as manager:
-                    result = manager.run()
+                    result = manager.run(
+                        on_progress=lambda processed, total:
+                            progress("collection", processed, total)
+                    )
                     require(result["completed"] == 1, "Incomplete collection")
                     print("COLLECTION_OK", result["expected_count"], flush=True)
                     emit("collection", "ok",
@@ -72,6 +78,8 @@ def refresh(staging, headed=False, execute=False, *, on_event=None,
                     evidence = qualify(
                         client, *connections, delay=1,
                         expected_account=anchor["account_fingerprint"],
+                        on_progress=lambda processed, total:
+                            progress("qualification", processed, total),
                     )
                 evidence["attempt_id"] = attempt.attempt_id
                 evidence_path = save_evidence(DATA / "validation-evidence", evidence)

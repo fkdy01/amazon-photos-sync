@@ -211,6 +211,8 @@ def qualify(
     staging_db,
     delay=1,
     expected_account=None,
+    *,
+    on_progress=None,
 ):
 
     started_at = now()
@@ -245,7 +247,10 @@ def qualify(
         bound_client,
         staging_db,
         delay=delay,
-    ).validate(order_independent=True)
+    ).validate(
+        order_independent=True,
+        on_progress=on_progress,
+    )
 
     require(
         validation["full_remote_revalidated"]

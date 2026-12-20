@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .inventory_manager import InventoryManager, now
 from .exceptions import ProtocolError
+from .progress import notify_progress
 
 
 class FullInventoryManager:
@@ -142,7 +143,7 @@ class FullInventoryManager:
             ).encode()
         ).hexdigest()
 
-    def validate_resume(self):
+    def validate_resume(self, on_progress=None):
 
         state = self.state()
 
@@ -186,6 +187,10 @@ class FullInventoryManager:
                     raise ProtocolError("Collected prefix changed: staging must be rebuilt")
                 seen.add(row[0])
 
+            notify_progress(
+                on_progress, len(seen), state["expected_count"]
+            )
+
             if index % 10 == 0:
                 print(f"Resume pages={index}/{len(pages)} assets={len(seen)}", flush=True)
 
@@ -201,7 +206,7 @@ class FullInventoryManager:
             flush=True
         )
 
-    def run(self, max_pages=None):
+    def run(self, max_pages=None, *, on_progress=None):
 
         self.client.authenticate()
 
@@ -210,7 +215,7 @@ class FullInventoryManager:
         if state["completed"]:
             return state
 
-        self.validate_resume()
+        self.validate_resume(on_progress)
 
         processed = 0
 
@@ -294,6 +299,8 @@ class FullInventoryManager:
                 ) from exc
 
             processed += 1
+
+            notify_progress(on_progress, next_offset, total)
 
             print(
                 f"Offset={next_offset}/{total} "

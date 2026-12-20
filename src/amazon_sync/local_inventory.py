@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from datetime import datetime, timezone
 
+from .progress import notify_progress
+
 
 def fingerprint(info):
     return (
@@ -254,6 +256,8 @@ class LocalInventoryManager:
         limit=None,
         cleanup=False,
         adapter_factory=None,
+        *,
+        on_progress=None,
     ):
 
         scan_id = self.start_scan(limit, cleanup)
@@ -265,7 +269,7 @@ class LocalInventoryManager:
                 self.adapter = adapter_factory()
 
             result = self._run(
-                limit, cleanup, stats
+                limit, cleanup, stats, on_progress
             )
 
             if result["errors"]:
@@ -312,7 +316,7 @@ class LocalInventoryManager:
 
             raise
 
-    def _run(self, limit, cleanup, stats):
+    def _run(self, limit, cleanup, stats, on_progress=None):
 
         stats.update({
             "processed": 0,
@@ -374,6 +378,15 @@ class LocalInventoryManager:
                     ))
 
             stats["processed"] += 1
+
+            notify_progress(
+                on_progress,
+                stats["processed"],
+                None,
+                cached=stats["cached"],
+                hashed=stats["hashed"],
+                errors=stats["errors"],
+            )
 
             if stats["processed"] % 100 == 0:
 
