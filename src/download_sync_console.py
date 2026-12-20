@@ -642,7 +642,7 @@ def _qualify_manifest(data, pointer):
         PLAN_REFUSED,
         "Manifest volumes incomplete",
     )
-    for action, volume in recount.items():
+    for action, volume in volumes.items():
         # Un volume recalcule doit correspondre ; les actions
         # exclues du CSV ne figurent jamais dans recount.
         require(

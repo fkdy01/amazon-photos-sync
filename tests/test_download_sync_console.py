@@ -1314,3 +1314,100 @@ def test_download_sync_023_invalid_journal_refused(
     assert exc_info.value.code == dsc.SUSPENDED
     assert state["instances"] == 0
     assert not (env["photos"] / "2026-12").exists()
+
+
+# ------------------------------------------------------------------
+# FIX01 (recette reelle R01) : plan valide contenant simultane-
+# ment une ligne DOWNLOAD et une ligne REVIEW_INVALID_CONTENT de
+# zero octet ; volumes et comptages du CSV exactement au manifeste.
+# ------------------------------------------------------------------
+
+
+def _build_mixed_volume_plan(tmp_path, volume_overrides=None):
+    """Plan synthetique : une ligne DOWNLOAD (taille > 0) et une
+    ligne REVIEW_INVALID_CONTENT de zero octet ; manifeste et
+    pointeur auto-coherents. Retourne (data, pointer)."""
+    data = tmp_path / "data"
+    plan_id = "20261220T000000000000Z-0123456789abcdef"
+    directory = data / "sync-plans" / plan_id
+    directory.mkdir(parents=True)
+    md5_download = hashlib.md5(REMOTE_A).hexdigest()
+    md5_invalid = hashlib.md5(b"contenu-invalide").hexdigest()
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, delimiter=dsc.CSV_DELIMITER)
+    writer.writerow(dsc.PLAN_COLUMNS)
+    writer.writerow([
+        "DOWNLOAD", md5_download, str(len(REMOTE_A)),
+        "a.jpg", "2026-12-01T00:00:00+00:00",
+        "/local/a.jpg", "amazon-9",
+    ])
+    writer.writerow([
+        "REVIEW_INVALID_CONTENT", md5_invalid, "0",
+        "corrupt.bin", "", "/local/corrupt.bin", "",
+    ])
+    csv_bytes = buffer.getvalue().encode("utf-8")
+    (directory / "plan.csv").write_bytes(csv_bytes)
+    digest = dsc.plan_digest(csv_bytes)
+    volumes = {
+        "DOWNLOAD": len(REMOTE_A),
+        "REVIEW_INVALID_CONTENT": 0,
+    }
+    volumes.update(volume_overrides or {})
+    manifest = {
+        "contract_version": 1,
+        "plan_id": plan_id,
+        "generated_at": iso_now(),
+        "engine_revision": "87e35d7",
+        "local_scan_id": 1,
+        "local_finished_at": iso_now(),
+        "amazon_publication_id": 1,
+        "amazon_published_at": iso_now(),
+        "heritage_refresh_id": 1,
+        "heritage_finished_at": iso_now(),
+        "qualified": True,
+        "qualified_for_absence": False,
+        "plan_digest": digest,
+        "row_count": 2,
+        "actions": {"DOWNLOAD": 1, "REVIEW_INVALID_CONTENT": 1},
+        "volumes_octets": volumes,
+        "business_fingerprint": "0" * 64,
+        "expires_at": "2999-12-31T00:00:00+00:00",
+    }
+    (directory / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True)
+    )
+    pointer = {
+        "plan_id": plan_id,
+        "plan_digest": digest,
+        "generated_at": iso_now(),
+    }
+    return data, pointer
+
+
+def test_download_sync_024_download_and_zero_byte_invalid_content(
+    tmp_path
+):
+    """FIX01 recette R01 : plan valide avec une ligne DOWNLOAD et
+    une ligne REVIEW_INVALID_CONTENT de zero octet : la
+    qualification accepte le plan et ne retient que le DOWNLOAD.
+    """
+    data, pointer = _build_mixed_volume_plan(tmp_path)
+    manifest, downloads = dsc._qualify_manifest(data, pointer)
+    assert manifest["volumes_octets"]["REVIEW_INVALID_CONTENT"] == 0
+    assert len(downloads) == 1
+    assert downloads[0]["amazon_id"] == "amazon-9"
+    assert downloads[0]["size"] == len(REMOTE_A)
+
+
+def test_download_sync_025_underestimated_volume_still_refused(
+    tmp_path
+):
+    """FIX01 : la protection contre un volume manifeste sous-evalue
+    reste operationnelle : refus normalise."""
+    data, pointer = _build_mixed_volume_plan(
+        tmp_path, {"DOWNLOAD": len(REMOTE_A) - 1}
+    )
+    with pytest.raises(dsc.ConsoleFailure) as exc_info:
+        dsc._qualify_manifest(data, pointer)
+    assert exc_info.value.code == dsc.PLAN_REFUSED
+    assert "Manifest volumes inconsistent" in str(exc_info.value)
