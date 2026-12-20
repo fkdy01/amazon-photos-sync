@@ -252,3 +252,115 @@ V0.1 : industrialisation du connecteur Amazon.
   sans jamais masquer une exception métier.
 - Tests : `tests/test_progress.py` (données synthétiques
   uniquement ; 19 tests dont 6 pour l'isolation B1).
+
+## L6-06-M01 — Moteur de téléchargement qualifié (2026-12-20)
+
+- download_flow.py : extraction du parcours de téléchargement de
+  `download_photos.py` sans changement de comportement (vérification
+  du montage, contrôle de nom de fichier, cache MD5 obligatoire,
+  scan, classement chronologique D52, publication avec détection
+  `already_present`, contrôle des objets distants) ;
+  `download_photos.py` importe ce module, comportement préservé.
+- download_sync_console.py : console `DOWNLOAD_SYNC` (contrat
+  version 1, `uv run python -u src/download_sync_console.py` sans
+  argument) n'exécutant que les actions DOWNLOAD d'un plan de
+  synchronisation immuable qualifié.
+  - Contrat : stdin JSON strict ≤ 64 Kio, champs exacts
+    {plan_id, plan_digest, mode, confirmed_count, confirmed_bytes,
+    confirm} (+ content{md5, size} en mode unit) ; stdout JSON
+    unique ≤ 4 Kio à 15 champs ; stderr JSONL ≤ 64 Kio (phases
+    qualification/download/summary, progression cadencée
+    ProgressGate, réserve de 2048 octets pour la fin de phase).
+  - Qualification : pointeur ≤ 4 Kio, manifeste ≤ 64 Kio, CSV ≤
+    64 Mio ; digests et fraîcheur vérifiés ; qualifications PLAN_SYNC
+    réutilisées (générations, empreinte métier version 3 avec
+    arbitrages et protections, périmètre photo confirmé) ; toute
+    divergence -> refus qualifié, jamais de téléchargement partiel
+    non qualifié.
+  - Verrous : ordre fixe inventory -> local -> heritage -> upload ->
+    download (`.lock` dans data/) ; occupation -> ENGINE_BUSY.
+  - D52=A : classement chronologique, nommage et gestion des
+    collisions existants conservés (download_flow).
+  - D53=A : modes unit (contenu confirmé unique) et batch (toutes
+    les actions DOWNLOAD sélectionnées).
+  - D54=A : seuls les échecs isolés autorisés permettent la
+    poursuite du lot (objet introuvable -> item failed, nom de
+    fichier invalide -> item refused) ; toute incohérence des
+    métadonnées ou de l'intégrité suspend le lot
+    (DOWNLOAD_SYNC_SUSPENDED), de même qu'un incident de session,
+    d'identité, de stockage ou technique non qualifié ; aucun rejeu
+    automatique.
+  - D55=A : aucune actualisation locale/patrimoniale ni régénération
+    de plan ; les inventaires et le patrimoine ne sont pas mutés.
+  - Liste fermée d'erreurs : ENGINE_BUSY,
+    ENGINE_PRECONDITION_FAILED, LOCAL_DISK_UNAVAILABLE,
+    DOWNLOAD_SYNC_REQUEST_INVALID,
+    DOWNLOAD_SYNC_CONFIRMATION_REQUIRED,
+    DOWNLOAD_SYNC_PLAN_REFUSED, PLAN_SOURCE_STALE,
+    PLAN_SOURCE_INCONSISTENT, PLAN_HERITAGE_INCONSISTENT,
+    DOWNLOAD_SYNC_SUSPENDED, DOWNLOAD_SYNC_INCOMPLETE,
+    ENGINE_RESULT_UNKNOWN.
+  - Traçabilité : journal privé `data/download-sync.log` (JSONL,
+    0600, ajout seul) ; authentification navigateurs réels
+    headless=False ; empreinte de compte confrontée à l'ancre
+    `data/account-identity.json` (0600 exigé).
+- interface_contracts.json : `DOWNLOAD_SYNC: 1` déclaré.
+- Tests : tests/test_download_sync_console.py (25 cas, bases
+  synthétiques temporaires uniquement) ; suite complète 706 PASS.
+
+## L6-06-M01-V2 — Corrections de revue indépendante (2026-12-20)
+
+- B1 — Qualification effective du plan : sous les verrous, le
+  résultat métier attendu est recalculé en mémoire avec les
+  fonctions communes de PLAN_SYNC (`build_plan` + `render_csv` +
+  `plan_digest`) et comparé au plan publié : digest CSV attendu,
+  compteurs d'actions et volumes (stricts), références des
+  generations sourcees, cohérence de l'identifiant du plan avec son
+  digest. Les éléments variables d'une nouvelle génération
+  (generated_at, expires_at, identifiant complet) ne sont jamais
+  comparés ; aucun nouveau plan n'est publié ; divergence ->
+  DOWNLOAD_SYNC_PLAN_REFUSED avant toute ouverture de session
+  Amazon. Test 002b réécrit (2 mutations paramétrées, digests
+  100 % cohérents : DOWNLOAD->UPLOAD et
+  REVIEW_MISSING_BOTH->DOWNLOAD) : refus attendu, aucune instance
+  client, aucune publication.
+- B2 — Cohérence des résultats partiels : `AuthenticationError`
+  interceptée pendant `client.download` ; erreurs d'ouverture et de
+  fermeture du contexte `BrowserDownloadClient` qualifiées
+  (`_suspension_reason`) ; compteurs des opérations déjà réalisées
+  conservés en cas d'incident ; issue `already_present` de
+  `publish_photo` comptée ; invariante
+  selected = downloaded + already_present + refused + failed +
+  unprocessed garantie ; `transferred_bytes` = octets
+  effectivement téléchargés et vérifiés (téléchargements du lot et
+  publications déjà présentes après vérification réelle), jamais
+  les octets du pré-scan local ; événement terminal de la phase
+  download portant les compteurs finaux du rapport (y compris
+  après suspension ou échec partiel). Tests 017 (authentification
+  interrompue après un premier téléchargement réussi), 018
+  (erreur d'intégrité pendant le téléchargement), 019
+  (already_present à la publication), 020/021 (ouverture/fermeture
+  du contexte client).
+- B3 — Protection du stockage : avant tout appel Amazon nécessitant
+  un transfert, `_check_storage` vérifie le montage attendu en
+  lecture-écriture (sonde d'écriture dans le périmètre photo),
+  réutilise `PhysicalInventoryAdapter` (identité physique du
+  disque, répertoires, montages imbriqués) et refuse par erreur
+  normalisée LOCAL_DISK_UNAVAILABLE ; `_check_scope` confronte le
+  périmètre réellement utilisé au périmètre qualifié ; contrôles
+  préservés avant publication (download_flow inchangé). Test 022
+  (périmètre non inscriptible : aucune session Amazon ouverte).
+- B4 — Journal de transfert : chaque contenu déjà présent est
+  tracé individuellement (item already_present /
+  physically_present) même sans session Amazon ; `_append_log`
+  refuse par OSError un journal existant non régulier, symbolique
+  (O_NOFOLLOW) ou insuffisamment protégé (fstat : fichier régulier,
+  permissions 0600 exigées, y compris sur fichier préexistant) ;
+  échec de traçabilité -> suspension prudente avec conservation du
+  bilan (run_start/run_end/item) ; aucune base de données ajoutée.
+  Test 023 paramétré (0644, lien symbolique, répertoire) ; test 005
+  étendu (entrées de journal).
+- Qualification : tests ciblés et suite complète Pytest moteur,
+  `git diff --check` propre ; aucune modification de
+  browser_upload.py / upload_photos.py ; aucun appel Amazon, aucun
+  téléchargement réel, aucun commit.
