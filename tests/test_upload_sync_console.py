@@ -1068,3 +1068,98 @@ def test_upload_sync_021_cli_main_collect_flush(
     # facture : la redirection _Sink n'a pas interrompu la phase.
     assert state["instances"] == 1
     assert state["client"].search_limits
+
+
+# ------------------------------------------------------------------
+# 14. FIX06 : interruption transitoire de la collecte distante.
+# ------------------------------------------------------------------
+
+def test_upload_sync_022_transient_collection_incident_crossed(
+    tmp_path, monkeypatch
+):
+    """FIX06 : deux incidents transitoires sans delai impose sur
+    les GET de collecte sont franchis par la reprise bornee au
+    meme offset ; l'execution se termine sans aucun rejeu de POST
+    (les deux televersements ont lieu une seule fois)."""
+    env, _ = build_upload_env(tmp_path, monkeypatch)
+    install_client(monkeypatch, env)
+    factory = usc.BrowserUploadClient
+    failures = {"n": 0}
+
+    def factory_flaky(headless=True):
+        client = factory(headless)
+        original = client.search
+
+        def flaky(offset=0, limit=200):
+            if failures["n"] < 2:
+                failures["n"] += 1
+                raise TransientError("Temporary error: HTTP 503")
+            return original(offset=offset, limit=limit)
+
+        client.search = flaky
+        return client
+
+    monkeypatch.setattr(
+        usc, "BrowserUploadClient", factory_flaky
+    )
+    report, _ = run_sync(env, make_request(env))
+
+    assert_contract(report)
+    assert report["status"] == "OK"
+    assert report["error_code"] is None
+    assert report["uploaded_count"] == 2
+    assert failures["n"] == 2
+
+    entries = read_log(env)
+    assert entries[-1]["event"] == "run_end"
+    assert entries[-1]["status"] == "OK"
+    # Chemin nominal : aucune trace de suspension ajoutee.
+    assert "detail" not in entries[-1]
+    uploaded_items = [
+        entry for entry in entries
+        if entry["event"] == "item"
+        and entry["outcome"] == "uploaded"
+    ]
+    assert len(uploaded_items) == 2
+
+
+def test_upload_sync_023_transient_collection_exhaustion_traced(
+    tmp_path, monkeypatch
+):
+    """FIX06 : incidents transitoires persistants au-dela du
+    budget : suspension propre sur la collecte, tracabilite
+    precise (categorie, dernier offset, tentatives), aucun
+    televersement et aucun POST."""
+    env, _ = build_upload_env(tmp_path, monkeypatch)
+    state = install_client(monkeypatch, env)
+    factory = usc.BrowserUploadClient
+
+    def factory_flaky(headless=True):
+        client = factory(headless)
+
+        def always_fails(offset=0, limit=200):
+            raise TransientError("Temporary error: HTTP 503")
+
+        client.search = always_fails
+        return client
+
+    monkeypatch.setattr(
+        usc, "BrowserUploadClient", factory_flaky
+    )
+    report, _ = run_sync(env, make_request(env))
+
+    assert_contract(report)
+    assert report["status"] == "FAIL"
+    assert report["error_code"] == usc.SUSPENDED
+    assert report["uploaded_count"] == 0
+    assert report["unprocessed_count"] == 2
+    assert state["client"].posts == []
+
+    entries = read_log(env)
+    assert entries[-1]["event"] == "run_end"
+    assert entries[-1]["reason"] == "remote_inventory"
+    assert entries[-1]["detail"] == {
+        "category": "transient",
+        "last_offset": 0,
+        "attempts": usc.upload_flow.COLLECTION_MAX_ATTEMPTS,
+    }

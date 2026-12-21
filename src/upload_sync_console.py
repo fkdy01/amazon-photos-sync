@@ -281,9 +281,10 @@ def error_code(exc):
 class _Suspend(Exception):
     """Suspension du lot : incident qualifie, arret prudent."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, detail=None):
         super().__init__(reason)
         self.reason = reason
+        self.detail = detail
 
 
 def _now():
@@ -797,6 +798,24 @@ def _suspension_reason(exc):
     return "technical"
 
 
+def _suspension_detail(exc):
+    """Trace de suspension : categorie precise de l'erreur et,
+    pour la collecte distante, dernier offset et nombre de
+    tentatives ; aucune donnee sensible."""
+    if isinstance(exc, AuthenticationError):
+        return {"category": "authentication"}
+    if isinstance(exc, TransientError):
+        detail = {"category": "transient"}
+        offset = getattr(exc, "collection_offset", None)
+        attempts = getattr(exc, "collection_attempts", None)
+        if type(offset) is int:
+            detail["last_offset"] = offset
+        if type(attempts) is int:
+            detail["attempts"] = attempts
+        return detail
+    return {"category": "protocol"}
+
+
 def _execute(data, config_path, scope, plan_id, plan_digest_value,
              request, selected, observations, progress):
     """Phase de televersement ; retourne (rapport, suspendu)."""
@@ -814,6 +833,7 @@ def _execute(data, config_path, scope, plan_id, plan_digest_value,
     transferred = 0
     completed = 0
     reason = None
+    suspension_detail = None
 
     try:
         _append_log(data, [{
@@ -908,7 +928,10 @@ def _execute(data, config_path, scope, plan_id, plan_digest_value,
                         AuthenticationError, TransientError,
                         ProtocolError,
                     ) as exc:
-                        raise _Suspend("remote_inventory") from exc
+                        raise _Suspend(
+                            "remote_inventory",
+                            _suspension_detail(exc),
+                        ) from exc
 
                     try:
                         known_ids = _known_remote_ids(data)
@@ -1231,6 +1254,7 @@ def _execute(data, config_path, scope, plan_id, plan_digest_value,
                             )
                 except _Suspend as exc:
                     reason = exc.reason
+                    suspension_detail = exc.detail
         except Exception as exc:
             # Erreurs d'ouverture ou de fermeture du contexte client
             # et incidents inattendus : comptes sans perdre les
@@ -1266,22 +1290,25 @@ def _execute(data, config_path, scope, plan_id, plan_digest_value,
             SUSPENDED if reason is not None else INCOMPLETE
         ),
     }
+    entry = {
+        "at": _now(),
+        "event": "run_end",
+        "plan_id": plan_id,
+        "status": report["status"],
+        "error_code": report["error_code"],
+        "reason": reason,
+        "uploaded_count": uploaded,
+        "already_present_count": already,
+        "refused_count": refused,
+        "failed_count": failed,
+        "uncertain_count": uncertain,
+        "unprocessed_count": unprocessed,
+        "transferred_bytes": transferred,
+    }
+    if suspension_detail is not None:
+        entry["detail"] = suspension_detail
     try:
-        _append_log(data, [{
-            "at": _now(),
-            "event": "run_end",
-            "plan_id": plan_id,
-            "status": report["status"],
-            "error_code": report["error_code"],
-            "reason": reason,
-            "uploaded_count": uploaded,
-            "already_present_count": already,
-            "refused_count": refused,
-            "failed_count": failed,
-            "uncertain_count": uncertain,
-            "unprocessed_count": unprocessed,
-            "transferred_bytes": transferred,
-        }])
+        _append_log(data, [entry])
     except OSError:
         # Echec de tracabilite terminale : suspension prudente,
         # bilan des contenus deja traites conserve.
