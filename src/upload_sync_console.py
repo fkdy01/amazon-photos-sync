@@ -1332,7 +1332,7 @@ def upload_sync(data, config_path, request, progress):
             _journal_uploads(observations["pilot_uploads"]),
             heritage=observations["heritage"],
             scope=observations["scope"],
-            arbitrations=observations["arbitrations"],
+            arbitrations=observations["arbitration_entries"],
         )
         require(
             current_fingerprint == manifest["business_fingerprint"],

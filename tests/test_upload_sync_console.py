@@ -34,9 +34,11 @@ from test_plan_sync_console import (
     add_upload,
     build_env,
     db_hashes,
+    insert_arbitration,
     observe_remote,
     publish_remote,
     seed_proof,
+    simulate_local_absence,
 )
 
 from amazon_sync.download_manager import execution_lock
@@ -973,3 +975,59 @@ def test_upload_sync_019_remote_inventory_progress(
         assert total == 1
     for processed, total, counters in upload_reports:
         assert total == 2
+
+
+# ------------------------------------------------------------------
+# 20. Regression R01 (FIX04) : le plan publie avec un arbitrage
+#     patrimonial applicable est correctement requalifie.
+# ------------------------------------------------------------------
+
+
+def test_upload_sync_020_plan_with_applicable_arbitration(
+    tmp_path, monkeypatch
+):
+    """R01 : c.jpg disparu des deux cotes avec une decision
+    ACCEPT_DISAPPEARANCE applicable. L'empreinte metier du plan
+    doit etre recalculee avec les triplets
+    observations["arbitration_entries"] ; avec le mapping de
+    decisions (cles d'identite), la qualification echouait a tort
+    avec UPLOAD_SYNC_PLAN_REFUSED.
+    """
+    env = build_env(tmp_path, monkeypatch, files=default_files())
+    add_remote(env, "amazon-1", "b.jpg")
+    observe_remote(env, "amazon-1", "b.jpg")
+    publish_remote(env)
+    simulate_local_absence(env, "c.jpg")
+    insert_arbitration(
+        env, "c.jpg", "ACCEPT_DISAPPEARANCE",
+        situation="BOTH_ABSENT",
+    )
+    seed_proof(env)
+    plan_report = psconsole.plan_sync(
+        env["data"], env["config"], lambda *args, **kwargs: None
+    )
+    assert plan_report["status"] == "OK"
+    assert plan_report["actions"] == {
+        "COMMON": 1,
+        "ACCEPTED_DISAPPEARANCE": 1,
+        "UPLOAD": 1,
+    }
+
+    monkeypatch.setattr(usc, "DATA", env["data"])
+    monkeypatch.setattr(usc, "CONFIG", env["config"])
+    write_anchor(env)
+    state = install_client(monkeypatch, env)
+    hashes_before = db_hashes(env)
+
+    report, _ = run_sync(env, make_request(env))
+
+    assert_contract(report)
+    assert report["status"] == "OK"
+    assert report["error_code"] is None
+    assert report["selected_count"] == 1
+    assert report["uploaded_count"] == 1
+    assert report["transferred_bytes"] == len(PAYLOAD_A)
+    assert [post["name"] for post in state["client"].posts] == ["a.jpg"]
+    # L'arbitrage ne modifie que le plan : aucun inventaire ni
+    # patrimoine touche pendant l'execution.
+    assert db_hashes(env) == hashes_before
