@@ -1031,3 +1031,40 @@ def test_upload_sync_020_plan_with_applicable_arbitration(
     # L'arbitrage ne modifie que le plan : aucun inventaire ni
     # patrimoine touche pendant l'execution.
     assert db_hashes(env) == hashes_before
+
+
+# ------------------------------------------------------------------
+# 21. Regression R01 (FIX05) : le parcours CLI redirige stdout et
+#     stderr vers _Sink ; FullInventoryManager imprime chaque page
+#     avec flush=True. Sans flush(), l'execution reelle etait
+#     suspendue avec reason="technical" (AttributeError masque).
+# ------------------------------------------------------------------
+
+
+def test_upload_sync_021_cli_main_collect_flush(
+    tmp_path, monkeypatch, capsys
+):
+    """Parcours CLI complet : redirection effective des sorties
+    vers _Sink et veritable collecteur FullInventoryManager sur
+    transport Amazon simule. Avant FIX05, le premier
+    print(..., flush=True) de la collecte distante levait
+    AttributeError sur _Sink ; l'exception etait masquee par le
+    except Exception externe (reason "technical") et l'execution
+    se suspendait sans transfert."""
+    env, _ = build_upload_env(tmp_path, monkeypatch)
+    state = install_client(monkeypatch, env)
+    request = make_request(env)
+
+    code, report = run_main(env, monkeypatch, request, capsys)
+
+    assert_contract(report)
+    assert code == 0
+    assert report["status"] == "OK"
+    assert report["error_code"] is None
+    assert report["selected_count"] == 2
+    assert report["uploaded_count"] == 2
+    assert report["transferred_bytes"] == len(PAYLOAD_A) + len(PAYLOAD_C)
+    # Le veritable FullInventoryManager a collecte via le client
+    # facture : la redirection _Sink n'a pas interrompu la phase.
+    assert state["instances"] == 1
+    assert state["client"].search_limits

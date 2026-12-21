@@ -1030,6 +1030,9 @@ class _Sink:
     def write(self, data):
         return len(data)
 
+    def flush(self):
+        return None
+
 
 class _Progress:
 
