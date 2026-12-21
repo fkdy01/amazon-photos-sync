@@ -4,6 +4,8 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
 
+from .exceptions import IntegrityError
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -43,7 +45,18 @@ class UploadStore:
             ON uploads(status);
         """)
 
-    def enqueue(self, path):
+        # Migration additive compatible : nom distant reellement
+        # utilise (D59=A), sans toucher aux donnees existantes.
+        present = {
+            row[1]
+            for row in self.db.execute("PRAGMA table_info(uploads)")
+        }
+        if "remote_name" not in present:
+            self.db.execute(
+                "ALTER TABLE uploads ADD COLUMN remote_name TEXT"
+            )
+
+    def enqueue(self, path, *, expected_md5=None, expected_size=None):
 
         path = Path(path).resolve()
 
@@ -54,6 +67,16 @@ class UploadStore:
             md5 = hashlib.file_digest(f, "md5").hexdigest()
 
         size = path.stat().st_size
+
+        # F01 : jamais d'insertion d'une identite differente du
+        # contenu confirme ; divergence = refusal avant ecriture.
+        if (
+            expected_md5 is not None
+            and md5 != str(expected_md5).lower()
+        ):
+            raise IntegrityError("Contenu local divergent")
+        if expected_size is not None and size != expected_size:
+            raise IntegrityError("Contenu local divergent")
 
         with self.db:
 
@@ -105,7 +128,10 @@ class UploadStore:
                 WHERE status = 'UPLOADING'
             """, (now(),))
 
-    def start_upload(self, tid):
+    def start_upload(self, tid, remote_name=None):
+        """Checkpoint durable AVANT le POST. remote_name (D59=A)
+        est persiste des ce point pour survivre a un crash ;
+        l'appel historique sans remote_name est inchangé."""
 
         with self.db:
 
@@ -113,12 +139,13 @@ class UploadStore:
                 UPDATE uploads
                 SET status = 'UPLOADING',
                     attempts = attempts + 1,
+                    remote_name = COALESCE(?, remote_name),
                     updated_at = ?
                 WHERE id = ?
                   AND status IN (
                       'PENDING', 'PAUSED_AUTH'
                   )
-            """, (now(), tid))
+            """, (remote_name, now(), tid))
 
             if cursor.rowcount != 1:
                 raise RuntimeError(
@@ -131,6 +158,7 @@ class UploadStore:
         status,
         amazon_id=None,
         error=None,
+        remote_name=None,
     ):
 
         with self.db:
@@ -139,12 +167,14 @@ class UploadStore:
                 UPDATE uploads
                 SET status = ?,
                     amazon_id = COALESCE(?, amazon_id),
+                    remote_name = COALESCE(?, remote_name),
                     last_error = ?,
                     updated_at = ?
                 WHERE id = ?
             """, (
                 status,
                 amazon_id,
+                remote_name,
                 error,
                 now(),
                 tid

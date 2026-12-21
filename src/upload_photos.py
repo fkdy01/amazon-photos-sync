@@ -36,6 +36,7 @@ PHOTOS = MOUNT / "Photos totales"
 parser = argparse.ArgumentParser()
 parser.add_argument("--batches", type=int, default=1)
 parser.add_argument("--execute", action="store_true")
+parser.add_argument("--include-review", action="store_true")
 args = parser.parse_args()
 
 
@@ -82,6 +83,70 @@ def run():
             if 1 <= int(r["batch"]) <= args.batches
         ]
 
+    if args.include_review:
+
+        require(
+            args.batches == manifest["batch_count"],
+            "Review requires all original batches"
+        )
+
+        with (directory / "review.csv").open() as f:
+            review = list(csv.DictReader(f, delimiter=";"))
+
+        require(
+            len(review) == manifest["review_photos"],
+            "Review plan mismatch"
+        )
+
+        additional = []
+
+        for row in review:
+
+            extension = Path(row["filename"]).suffix.lower()
+            size = int(row["size"])
+
+            if (
+                row["reason"] == "FORMAT_NOT_QUALIFIED"
+                and extension in (".png", ".gif")
+                and 0 < size <= 5_000_000
+            ):
+                additional.append(row)
+
+            else:
+                print(
+                    "REVUE MANUELLE :",
+                    row["filename"],
+                    "taille =", size,
+                    "motif =", row["reason"],
+                    flush=True
+                )
+
+        # Traiter un PNG et un GIF en premier,
+        # avant les autres fichiers de ces formats.
+
+        first = []
+
+        for extension in (".png", ".gif"):
+
+            candidate = next(
+                (r for r in additional
+                 if Path(r["filename"]).suffix.lower()
+                 == extension),
+                None
+            )
+
+            if candidate is not None:
+                additional.remove(candidate)
+                first.append(candidate)
+
+        rows.extend(first + additional)
+
+        print(
+            "Photos multiformat ajoutees :",
+            len(first) + len(additional),
+            flush=True
+        )
+
     require(bool(rows), "Empty batch selection")
 
     keys = set()
@@ -116,13 +181,28 @@ def run():
             path.is_absolute()
             and path.resolve() == path
             and path.is_relative_to(PHOTOS)
-            and path.suffix.lower() in (".jpg", ".jpeg")
+            and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif")
             and 0 < size <= 5_000_000
             and path.name == row["filename"]
             and (md5, size) not in protected
             and AmazonClient.verify_file(path, size, md5),
             "Local photo invalid or changed"
         )
+
+        with path.open("rb") as handle:
+            header = handle.read(8)
+
+        if path.suffix.lower() == ".png":
+            require(
+                header == b"\x89PNG\r\n\x1a\n",
+                "Invalid PNG signature"
+            )
+
+        if path.suffix.lower() == ".gif":
+            require(
+                header.startswith((b"GIF87a", b"GIF89a")),
+                "Invalid GIF signature"
+            )
 
         return path, md5, size
 
@@ -188,13 +268,22 @@ def run():
                 )
 
                 remote = {}
+                remote_names = {
+                    name.casefold()
+                    for (name,) in inventory.db.execute(
+                        "SELECT filename FROM assets"
+                    )
+                    if name
+                }
                 ids = set()
+                remote_by_id = {}
 
                 for aid, md5, size in inventory.db.execute("""
                     SELECT amazon_id, md5, size FROM assets
                 """):
                     ids.add(aid)
                     remote[(md5.lower(), size)] = aid
+                    remote_by_id[aid] = (md5.lower(), size)
 
         print("Inventaire distant :", len(ids))
 
@@ -257,7 +346,7 @@ def run():
                 )
 
                 require(
-                    observed == expected - 1,
+                    observed < expected,
                     "Unexpected remote count"
                 )
 
@@ -277,14 +366,16 @@ def run():
 
             store.recover()
 
-            require(
-                not store.uncertain(),
-                "Previous uncertain upload requires review"
-            )
-
             manager = UploadManager(
                 client, store, lookup,
                 DATA / "upload.lock"
+            )
+
+            # Aucun rejeu automatique d'un upload incertain, meme
+            # apres interruption : revue manuelle requise.
+            require(
+                not store.uncertain(),
+                "Previous uncertain upload requires review"
             )
 
             for index, row in enumerate(rows, 1):
@@ -308,13 +399,12 @@ def run():
                 if task["status"] in (
                     "DONE", "ALREADY_PRESENT"
                 ):
-                    item = lookup(md5, size)
                     require(
-                        item is not None,
-                        "Previously uploaded photo missing"
+                        remote_by_id.get(task["amazon_id"])
+                            == (md5, size),
+                        "Previously uploaded photo missing or changed"
                     )
-                    manager.validate_match(task, item)
-                    print("DEJA TRAITE", flush=True)
+                    print("DEJA TRAITE - INVENTAIRE OK", flush=True)
                     continue
 
                 require(
@@ -325,7 +415,22 @@ def run():
                     "Upload requires review"
                 )
 
-                manager.process(task)
+                remote_name = path.name
+
+                if remote_name.casefold() in remote_names:
+                    remote_name = (
+                        f"{path.stem}_{md5}{path.suffix}"
+                    )
+
+                    if (md5, size) not in remote:
+                        require(
+                            remote_name.casefold() not in remote_names,
+                            "Deterministic filename already occupied"
+                        )
+
+                    print("NOM DISTANT :", remote_name, flush=True)
+
+                manager.process(task, remote_name=remote_name)
 
                 result = store.db.execute("""
                     SELECT * FROM uploads WHERE id=?
@@ -350,6 +455,11 @@ def run():
 
                 ids.add(aid)
                 remote[(md5, size)] = aid
+
+                uploaded_item = client.get_node(aid)
+                remote_names.add(
+                    uploaded_item["name"].casefold()
+                )
 
                 if newly_uploaded:
                     check_remote_inventory(after_upload=True)

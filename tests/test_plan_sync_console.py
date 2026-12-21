@@ -77,9 +77,13 @@ def stale_iso(seconds=90000):
     ).isoformat()
 
 
-def build_env(tmp_path, monkeypatch, files=None):
+def build_env(tmp_path, monkeypatch, files=None,
+              photo_extensions=None):
     """Environnement 100 % synthetique hors base operationnelle."""
     files = FILES if files is None else files
+    photo_extensions = (
+        [".jpg"] if photo_extensions is None else photo_extensions
+    )
     root = tmp_path / "disk"
     photos = root / "Photos totales"
     photos.mkdir(parents=True)
@@ -87,7 +91,7 @@ def build_env(tmp_path, monkeypatch, files=None):
     config.write_text(json.dumps({
         "root": str(root),
         "include_directories": ["Photos totales"],
-        "photo_extensions": [".jpg"],
+        "photo_extensions": photo_extensions,
         "video_extensions": [".mp4"],
     }))
     monkeypatch.setattr(

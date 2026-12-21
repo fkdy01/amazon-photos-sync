@@ -961,6 +961,7 @@ def test_download_sync_013_interface_contracts():
         "HERITAGE_ARBITRATION_DECISION": 1,
         "PLAN_SYNC": 1,
         "DOWNLOAD_SYNC": 1,
+        "UPLOAD_SYNC": 1,
     }
 
 

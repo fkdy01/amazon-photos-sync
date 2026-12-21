@@ -789,12 +789,12 @@ class _SyncProgress:
             )
             self.open_phase = None
 
-    def report(self, processed, total, **counters):
+    def report(self, processed, total, phase="download", **counters):
         """Progression reelle du transfert ; jamais inventee."""
         if not self.gate.allow():
             return
         event = {
-            "phase": "download", "status": "progress",
+            "phase": phase, "status": "progress",
             "processed": processed, "total": total,
             **counters,
         }

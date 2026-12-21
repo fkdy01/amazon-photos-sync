@@ -410,3 +410,208 @@ Révision de référence : `441aac9` ; console associée : `bad2a90`.
 - Point non bloquant côté moteur : précision des diagnostics de refus.
 - Reprise suivante : synchronisation montante réelle (L6-07) — contrat
   à définir par revue humaine avant tout développement ; non engagé.
+
+## L6-07-M01 — Moteur d'upload synchronisation montante (2026-12-21)
+
+Révision de référence : `c045252` ; travaux non commités, patch
+cumulatif attendu hors dépôt.
+
+- Périmètre D56=B (qualifications A01/A02) : formats
+  photographiques `.jpg`, `.jpeg`, `.png`, `.gif`, `.heic` ;
+  plafond 25 000 000 octets ; aucune vidéo. Constantes uniques
+  `SUPPORTED_UPLOAD_EXTENSIONS` et `MAX_UPLOAD_BYTES` dans
+  `browser_upload.py`, partagées par le moteur et la console ;
+  signatures PNG/GIF/HEIC vérifiées avant envoi ; le traitement
+  ponctuel `--resolve-409` de l'historique n'est pas réintroduit.
+- upload_flow.py (nouveau) : helpers partagés — collecte distante
+  complète temporaire (une seule par exécution normale, D58=B),
+  contrôles de propagation existants après chaque téléversement
+  effectif (D61=A, cadence 0/1/2/4/8/15/30 s), résolution
+  déterministe du nom distant avec renommage `stem_md5.ext` en cas
+  de collision, jamais d'écrasement (D59=A).
+- upload_store.py : migration additive `remote_name` (colonne
+  TEXT, bases existantes préservées) ; `finish(..., remote_name)`.
+- upload_manager.py : `process(task, *, remote_name=None)` ; sans
+  remote_name, appel client compatible historique. Checkpoint
+  avant POST, vérification distante `get_node` après POST, état
+  UNCERTAIN jamais rejoué automatiquement conservés.
+- upload_photos.py (historique) : `--resolve-409` et bloc codé en
+  dur supprimés ; intégration propre des modifications historiques
+  (D57=A) ; garde incertaine `store.uncertain()` conservée.
+- upload_sync_console.py (nouveau) : console `UPLOAD_SYNC`
+  (contrat version 1, sans argument) n'exécutant que les actions
+  UPLOAD de taille strictement positive d'un plan immuable
+  qualifié.
+  - Contrat : stdin JSON strict ≤ 64 Kio, champs exacts
+    {plan_id, plan_digest, mode, confirmed_count, confirmed_bytes,
+    confirm} (+ content{md5, size} en mode unit, D60=A) ; stdout
+    JSON unique ≤ 4 Kio à 16 champs (dont uncertain_count) ;
+    stderr JSONL ≤ 64 Kio (phases qualification/upload/summary).
+    status OK uniquement si refused, failed, uncertain et
+    unprocessed valent tous zéro.
+  - Qualification : réutilisation intégrale de PLAN_SYNC
+    (pointeur, manifeste, CSV, générations, empreinte métier,
+    journaux d'uploads en lecture seule) ; recalcul en mémoire du
+    résultat métier attendu ; l'empreinte est calculée une seule
+    fois sous verrous avant toute écriture — les écritures dans
+    uploads.db ne invalident pas le lot en cours mais rendent tout
+    plan antérieur non réutilisable.
+  - Intégrité locale : taille et MD5 revérifiés avant tout enqueue
+    et avant tout POST ; fichier modifié entre qualification et
+    lecture = échec isolé tracé, jamais un autre contenu envoyé.
+  - Contrôle distant : inventaire complet temporaire (D58=B),
+    identité du compte confrontée à l'ancre, objets déjà publiés
+    devant rester présents, collecte insuffisante = suspension ;
+    contenu déjà distant revifié par `get_node`, jamais re-envoyé.
+  - Verrous : inventory -> local -> heritage -> upload (pas de
+    download.lock).
+  - Liste fermée d'erreurs : ENGINE_BUSY,
+    ENGINE_PRECONDITION_FAILED, LOCAL_DISK_UNAVAILABLE,
+    UPLOAD_SYNC_REQUEST_INVALID,
+    UPLOAD_SYNC_CONFIRMATION_REQUIRED, UPLOAD_SYNC_PLAN_REFUSED,
+    PLAN_SOURCE_STALE, PLAN_SOURCE_INCONSISTENT,
+    PLAN_HERITAGE_INCONSISTENT, UPLOAD_SYNC_SUSPENDED,
+    UPLOAD_SYNC_INCOMPLETE, ENGINE_RESULT_UNKNOWN.
+  - Traçabilité : journal privé `data/upload-sync.log` (JSONL,
+    0600, ajout seul), une entrée par exécution et par contenu ;
+    aucun chemin absolu journalisé.
+- download_sync_console.py : `_SyncProgress.report` accepte un
+  paramètre `phase` rétrocompatible (aucun changement de
+  comportement DOWNLOAD_SYNC).
+- interface_contracts.json : `UPLOAD_SYNC: 1` déclaré.
+- Tests : tests/test_upload_sync_console.py (17 cas),
+  tests/test_browser_upload.py (14 cas), 3 cas ajoutés dans
+  tests/test_upload_manager.py ; suites 100 % synthétiques
+  temporaires, aucun appel Amazon. Suite complète 752 PASS ;
+  `git diff --check` propre.
+- Non fait (volontaire) : aucun upload réel, aucune recette réelle
+  (proposition à valider par revue humaine), aucune modification
+  des bases operationnelles, aucun commit.
+
+## L6-07-M01-FIX01 — Corrections de revue indépendante (2026-12-21)
+
+Corrections ciblées des anomalies F01 à F04 ; aucun refactoring,
+aucun appel Amazon, aucune base opérationnelle modifiée.
+
+- F01 — Intégrité avant POST (bloquant) : l'identité confirmée est
+  transmise explicitement au client
+  (`BrowserUploadClient.upload(..., expected_md5, expected_size)`) ;
+  les octets réellement lus sont comparés à cette identité avant
+  tout POST, divergence = `IntegrityError` sans emission.
+  `UploadStore.enqueue(..., expected_md5, expected_size)` refuse
+  toute insertion d'une identité divergente. `UploadManager`
+  transmet l'identité de la tâche et qualifie le refus pré-POST en
+  FAILED (aucune création distante possible) ; contrôles de montage
+  et de chemin préservés. Tests : véritable client navigateur avec
+  HTTP simulé (tests 46-49 niveau moteur, deux cas navigateur),
+  reproduction indépendante modification pendant lookup = ZERO POST.
+- F02 — Cohérence du bilan (bloquant) : dans `_execute`, un état
+  non concluant (PENDING) suspend sans être compté comme terminé
+  (il reste `unprocessed`) ; l'écriture établie DONE est
+  comptabilisée et tracée avant les vérifications post-DONE
+  (get_node, propagation), une suspension ultérieure ne masque
+  plus le bilan ; `AuthenticationError` après le checkpoint
+  UPLOADING relit le journal et compte la création potentielle non
+  confirmée comme incertaine avant suspension. Invariante
+  selected = uploaded + already_present + refused + failed +
+  uncertain + unprocessed garantie sur chaque chemin. Tests 015
+  (PENDING), 016 (erreur post-DONE), 017 (authentification après
+  checkpoint).
+- F03 — Protections historiques : `validate_match(task, item,
+  owner=None)` vérifie le propriétaire du nœud distant avant toute
+  conclusion DONE/ALREADY_PRESENT (owner absent = compatibilité
+  historique) ; garde `store.uncertain()` réintroduite dans la
+  console après `recover()` (blocage historique des nouvelles
+  écritures, test 018) ; les états UNCERTAIN conservent le nom
+  distant prévu (`finish(..., remote_name)`, test 47).
+- F04 — Progression collecte distante : `upload_flow.collect_remote`
+  réutilise le callback `on_progress` de
+  `FullInventoryManager.run()` ; la console émet une phase
+  `remote_inventory` distincte de la phase `upload`, sans mélange
+  des objets Amazon collectés avec les fichiers à transférer
+  (test 019).
+- Tests : 11 cas ajoutés (5 console, 4 moteur, 2 navigateur) ;
+  suite complète 763 PASS ; `git diff --check` propre.
+
+## L6-07-M01-FIX02 — Corrections finales ciblées (2026-12-21)
+
+Corrections finales validées par revue indépendante ; FIX01
+préserve tel quel. Aucun appel Amazon, aucun transfert réel,
+aucune base opérationnelle modifiée.
+
+1. Protection du fichier source (bloquant) : la validation du
+   chemin est rapprochée de la lecture effective, avant tout POST.
+   `BrowserUploadClient.upload` lit la source via
+   `os.open(..., O_NOFOLLOW)` + `fstat` : liens symboliques et
+   fichiers non réguliers refusés (`IntegrityError`, qualifiée en
+   FAILED sans POST par `UploadManager`) ; lecture bornée à
+   `MAX_UPLOAD_BYTES + 1` (aucune surallocation pour les fichiers
+   volumineux, le contrôle de taille existant rejette tout
+   dépassement). `UploadManager` revalide la source (régulier, non
+   lien) après le lookup distant et avant le checkpoint durable.
+   `local_file_matches` de la console refuse les liens symboliques.
+   Contrôles de montage et de périmètre physique (répertoires
+   parents, `check_mount`, `PhysicalInventoryAdapter`) préservés.
+   Tests : reproduction indépendante fichier remplacé par lien
+   symbolique à contenu identique pendant le lookup = ZERO POST
+   (véritable client navigateur avec HTTP simulé, plus cas moteur
+   test 50, cas fichier non régulier).
+2. Vérifications complémentaires : `lookup()` de la console
+   vérifie que l'identifiant retourné par `get_node` correspond
+   exactement à celui demandé (sinon `ProtocolError` → REVIEW_
+   REQUIRED, jamais de conclusion sur un nœud non confirmé) ;
+   `UploadStore.start_upload(tid, remote_name=None)` persiste le
+   nom distant prévu au checkpoint durable avant le POST (test 51 :
+   survie à un crash, `recover()` → UNCERTAIN avec traçabilité).
+   Compatibilité historique conservée : appel antérieur
+   `start_upload(tid)` inchangé ; appelants réels d'`UploadManager`
+   (`upload_photos.py`, `upload_photo_pilot.py`, console) vérifiés,
+   aucune modification nécessaire.
+- Tests : 4 cas ajoutés (2 navigateur, 2 moteur) ; suite complète
+  767 PASS ; `git diff --check` propre.
+
+## L6-07-M01-FIX03 — Finalisation de la protection du chemin (2026-12-21)
+
+FIX02 validé sauf un scénario reproduit indépendamment :
+`O_NOFOLLOW` ne protège que le dernier composant ; un répertoire
+parent remplacé par un lien symbolique (cible à mêmes MD5 et
+taille) laissait passer 1 POST et DONE. Correction minimale,
+aucun autre comportement modifié ; aucun appel Amazon, aucun
+commit/push.
+
+- `browser_upload._open_source(path)` : ouverture sécurisée sans
+  suivre aucun lien symbolique — chaque composant est ouvert par
+  openat depuis le descripteur du précédent (`O_DIRECTORY` pour les
+  répertoires parents, `O_NOFOLLOW` partout), avant tout POST.
+  Toute divergence (lien, disparition, droit refusé) est un refus
+  (`IntegrityError` → FAILED sans création distante possible).
+- Qualification du montage préservée (`check_mount`, périmètre
+  physique) ; lecture bornée à `MAX_UPLOAD_BYTES + 1` et contrôles
+  MD5/taille conservés tels quels.
+- Tests : reproduction indépendante — remplacement du répertoire
+  parent pendant le lookup distant avec le véritable
+  `BrowserUploadClient` et HTTP simulé = ZERO POST (moteur test 52,
+  cas navigateur `test_upload_parent_symlink_refuse_zero_post`) ;
+  cas nominal préservé (`test_upload_chemin_nominal_preserve`).
+- Tests : 3 cas ajoutés (1 moteur, 2 navigateur) ; suite complète
+  770 PASS ; `git diff --check` propre.
+
+## L6-07-M01-FIX03-B — Correction de fuite de descripteurs (2026-12-21)
+
+FIX03 validé fonctionnellement ; correction strictement limitée à
+`_open_source()` dans `browser_upload.py`, aucun autre comportement
+modifié. Fuite reproduite indépendamment : 100
+ouvertures/fermetures de fichiers laissaient des descripteurs de
+répertoires ouverts.
+
+- `_open_source(path)` : chaque descripteur de répertoire est fermé
+  dès que le suivant est ouvert ; le dernier descripteur de
+  répertoire est fermé via `finally`, en cas de succès comme
+  d'erreur. Seul le descripteur du fichier final revient à
+  l'appelant.
+- Tests de non-fuite sur 100 ouvertures via `/proc/self/fd` : cas
+  nominal et cas d'erreur (parent devenu lien symbolique) ; les
+  deux tests échouent sur le code pré-correction (fuite démontrée)
+  et PASS sur le code corrigé.
+- Tests ciblés (browser + moteur) : 44 PASS ; suite complète
+  772 PASS ; `git diff --check` propre. Aucun commit ni push.

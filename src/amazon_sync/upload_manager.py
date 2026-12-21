@@ -27,7 +27,14 @@ class UploadManager:
         self.lock_path = lock_path
 
     @staticmethod
-    def validate_match(task, item):
+    def validate_match(task, item, owner=None):
+
+        # F03 : proprietaire du noeud distant verifie avant toute
+        # conclusion (owner facultatif : compatibilite historique).
+        if owner is not None and item.get("ownerId") != owner:
+            raise IntegrityError(
+                "Proprietaire distant different"
+            )
 
         cp = item.get("contentProperties") or {}
 
@@ -43,6 +50,9 @@ class UploadManager:
 
         return item["id"]
 
+    def _owner(self):
+        return getattr(self.client, "owner", None)
+
     def reconcile_uncertain(self):
 
         for task in self.store.uncertain():
@@ -56,7 +66,9 @@ class UploadManager:
 
                 if item is not None:
 
-                    aid = self.validate_match(task, item)
+                    aid = self.validate_match(
+                        task, item, owner=self._owner()
+                    )
 
                     self.store.finish(
                         task["id"],
@@ -114,7 +126,9 @@ class UploadManager:
 
                 self.process(task)
 
-    def process(self, task):
+    def process(self, task, *, remote_name=None):
+        """Traite une tache ; remote_name explicite remplace le nom
+        par defaut (gestion deterministe des collisions, D59=A)."""
 
         tid = task["id"]
         path = Path(task["path"])
@@ -159,6 +173,7 @@ class UploadManager:
                 aid = self.validate_match(
                     task,
                     existing,
+                    owner=self._owner(),
                 )
 
                 self.store.finish(
@@ -199,16 +214,57 @@ class UploadManager:
 
             return
 
+        # F02 : revalidation de la source au plus pres du POST.
+        # Seuls les fichiers regulates sont acceptes ; un fichier
+        # remplace par un lien symbolique (memes MD5 et taille)
+        # est refuse avant checkpoint, donc avant tout POST.
+        if path.is_symlink() or not path.is_file():
+
+            self.store.finish(
+                tid,
+                "FAILED",
+                error="Local source not a regular file",
+            )
+
+            return
+
         # Checkpoint durable AVANT le POST.
 
-        self.store.start_upload(tid)
+        self.store.start_upload(tid, remote_name=remote_name)
 
         try:
+            # F01 : l'identite confirmee est transmise explicitement
+            # au client ; les octets reellement transmis seront
+            # compares avant tout POST.
+            try:
+                if remote_name is None:
+                    result = self.client.upload(
+                        path,
+                        execute=True,
+                        expected_md5=task["md5"],
+                        expected_size=task["size"],
+                    )
+                else:
+                    result = self.client.upload(
+                        path,
+                        execute=True,
+                        remote_name=remote_name,
+                        expected_md5=task["md5"],
+                        expected_size=task["size"],
+                    )
+            except IntegrityError:
 
-            result = self.client.upload(
-                path,
-                execute=True,
-            )
+                # Refus avant tout POST : contenu local divergent,
+                # aucune creation distante possible.
+
+                self.store.finish(
+                    tid,
+                    "FAILED",
+                    error="Local content diverged before upload",
+                    remote_name=remote_name,
+                )
+
+                return
 
             aid = result.get("amazon_id")
 
@@ -226,7 +282,9 @@ class UploadManager:
 
             item = self.client.get_node(aid)
 
-            self.validate_match(task, item)
+            self.validate_match(
+                task, item, owner=self._owner()
+            )
 
             if item["id"] != aid:
                 raise IntegrityError(
@@ -237,6 +295,7 @@ class UploadManager:
                 tid,
                 "DONE",
                 amazon_id=aid,
+                remote_name=remote_name,
             )
 
         except AuthenticationError:
@@ -244,7 +303,8 @@ class UploadManager:
             self.store.finish(
                 tid,
                 "UNCERTAIN",
-                error="Authentication during upload"
+                error="Authentication during upload",
+                remote_name=remote_name,
             )
 
             raise
@@ -258,4 +318,5 @@ class UploadManager:
                 tid,
                 "UNCERTAIN",
                 error=type(exc).__name__,
+                remote_name=remote_name,
             )
