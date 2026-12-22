@@ -615,3 +615,372 @@ répertoires ouverts.
   et PASS sur le code corrigé.
 - Tests ciblés (browser + moteur) : 44 PASS ; suite complète
   772 PASS ; `git diff --check` propre. Aucun commit ni push.
+
+## L8-01 — Planification lecture seule, tranche suppression BOTH (2026-12-22)
+
+Premiere tranche metier de suppression bilaterale demandee
+explicitement : preparation et revalidation d'une selection exacte
+sur fixtures uniquement. Aucune suppression (même opérationnelle),
+aucun test reel, aucun accès production, aucune nouvelle
+rétention, aucun commit/push.
+
+- Nouveau module moteur minimal `src/deletion_plan.py`, sans CLI :
+  `build_deletion_plan(data, config_path, content_ids)` et
+  `revalidate_deletion_plan(data, config_path, plan)`.
+- Reutilisation des mécanismes existants : qualification locale et
+  distante (`refresh_heritage_console`), qualifications de
+  génération et cohérence patrimoine V2 (`plan_sync_console`),
+  digest canonique (`inventory_qualification`), verrous moteur.
+  Seule une erreur SQLite brute sur base corrompue est encadrée
+  localement (refus à code fermé), l'existant n'est pas modifié.
+- Sélection explicite : 1 à 100 content_id entiers positifs, sans
+  doublon. Plan canonique stable (sans horloge murale) avec
+  générations, contenu/copies toutes (LOCAL en chemins relatifs,
+  AMAZON par identifiant), portée BOTH et digest ; revalidation
+  stricte avant future confirmation/exécution.
+- Refus : contenu inconnu ou non observé, identité douteuse,
+  localisation UNKNOWN ou non corroborée par les observations,
+  inventaire périmé, non qualifié, incomplet ou non publié, base
+  illisible.
+- Tests `tests/test_deletion_plan.py` (fixtures synthétiques,
+  réutilisation des helpers de `test_plan_sync_console`) :
+  20 PASS avec `timeout --kill-after=5s 45s .venv/bin/python
+  -m pytest -q -p no:cacheprovider tests/test_deletion_plan.py`.
+  Hash des trois bases inchangé après planification.
+- Limites : pas d'exécution ni de confirmation (lots suivants),
+  pas de circuit de connecteur distant, pas de copie/quarantaine/
+  rétention (décision utilisateur attendue), revalidation à faire
+  relire par Desktop avant toute qualification de jalon.
+
+Prochaine action unique : faire examiner et relancer les tests par
+Desktop pour qualification du jalon L8-01.
+
+## L8-01-FIX01/02 — Revue Desktop : desired_state et plan mal formé (2026-12-22)
+
+Deux corrections bornées sur `src/deletion_plan.py`, sans périmètre
+supplémentaire, sans commit.
+
+- F1 : chaque entrée du plan porte désormais le `desired_state`
+  patrimonial (KEEP/DELETE) du contenu, inclus dans le payload et
+  le digest canonique ; un changement d'état après aperçu fait
+  refuser la revalidation (PLAN_STALE). Aucune mutation de
+  `desired_state` et aucune nouvelle politique de suppression.
+  Un `desired_state` hors KEEP/DELETE est refusé (identité
+  patrimoniale douteuse).
+- F2 : `revalidate_deletion_plan` refuse un plan mal formé
+  (plan non dict, entries non liste ou vide, entrée non dict,
+  content_id manquant/invalide/booléen) par ConsoleFailure
+  PLAN_STALE, jamais par KeyError/TypeError.
+- Tests : 31 PASS (dont 1 nouveau test de changement
+  d'`desired_state` et 10 cas de plan mal formé) via
+  `timeout --kill-after=5s 45s .venv/bin/python -m pytest -q -p
+  no:cacheprovider tests/test_deletion_plan.py`.
+- Décision utilisateur consignée : aucune copie de récupération,
+  de quarantaine ni de rétention supplémentaire n'est demandée
+  pour cette tranche ; la suppression effective BOTH, avec
+  confirmation, vérification, traçabilité et anti-restauration,
+  reste soumise à autorisation explicite-specificque et n'est pas
+  opérationnelle dans L8-01.
+
+Prochaine action unique : qualification Desktop du jalon L8-01
+corrigé.
+
+Qualification Desktop L8-01 (2026-12-22) : 31 tests ciblés PASS,
+suite moteur hors ligne 814 PASS en 9,56 s, diff propre. Deux tours Qwen4
+avec routage vérifié (session `01a29de5-03ca-7522-b1dc-468dac6fffd9`).
+La suppression physique n’est pas implémentée. Aucune opération réelle.
+Prêt pour validation humaine ; suite : arbitrage sur la suppression Amazon
+(corbeille native ou effacement définitif), puis exécution et vérification BOTH.
+
+## L8-02 — Moteur d'exécution BOTH hors ligne (2026-12-22)
+
+Direction retenue par l'utilisateur : corbeille native Amazon et
+suppression locale effective. Cette tranche ne met en oeuvre que le
+flux d'exécution testable hors ligne, sans aucune invocation réelle.
+
+- `src/deletion_execution.py` : `execute_deletion(data, config_path,
+  plan, confirmed, confirmed_digest, trash)`. Confirmation stricte
+  (booléen réel + digest exact) avant toute mutation ; revalidation du
+  plan L8-01 sous verrous moteur conservés jusqu'à la fin (factorisation
+  minimale de `deletion_plan` : `acquire_locks`, `collect_sources`,
+  `generations_of`, `assemble_plan`, `entries_for` — comportement L8-01
+  inchangé) ; plan consommé (demande EXECUTING/DONE pour ce digest)
+  refusé PLAN_STALE, sans rejeu automatique.
+- Avant toute suppression : sauvegarde patrimoine vérifiée à l'image
+  des opérations moteur existantes, puis intention DELETE
+  (`desired_state`) et demande `deletion_requests` EXECUTING avec digest
+  du plan, en transaction commise. HeritageStore V2 réutilisé, aucune
+  migration ; bases d'inventaire jamais modifiées.
+- Amazon d'abord via l'interface corbeille injectée (aucune route HTTP
+  inventée, aucune erreur d'adaptateur jamais brute) : identité distante
+  exacte vérifiée avant chaque appel, retrait de galerie confirmé après
+  corbeille. Local ensuite : montage et périmètre canoniques, lstat
+  fichier régulier (symlinks refusés), MD5+taille recalculés
+  immédiatement avant suppression via `dir_fd` du parent protégé
+  (`O_DIRECTORY|O_NOFOLLOW`, identité vérifiée près de l'unlink),
+  absence confirmée. Aucune suppression locale tant que les copies
+  distantes visées ne sont pas prouvées retirées.
+- Résultat DONE seulement si toutes copies vérifiées ; premier échec ou
+  ambiguïté : reste suspendu, demandes EXECUTING clôturées FAILED avec
+  events (`DELETION_INTENT_RECORDED`, `DELETION_AMAZON_TRASHED`,
+  `DELETION_LOCAL_REMOVED`, `DELETION_SUSPENDED`, `DELETION_FAILED`,
+  `DELETION_COMPLETED`), tombstones conservés, pas de rollback, pas de
+  purge, pas de remise en galerie, pas de rejeu. Rapports sans chemins
+  absolus.
+- Tests : 42 PASS (31 L8-01 + 11 L8-02) avec `timeout --kill-after=5s
+  45s .venv/bin/python -m pytest -q -p no:cacheprovider
+  tests/test_deletion_plan.py tests/test_deletion_execution.py`.
+  Couverture : DONE toutes copies vérifiées (hash inventaires inchangés,
+  sauvegarde présente, anti-restauration), confirmation incorrecte =
+  zéro appel/effacement, plan périmé et plan consommé refusés, échec
+  distant conserve le local, galerie non confirmée, identité changée
+  entre qualification et suppression refusée, partiel multi-copies
+  traçable (symlink refusé, cible intacte, suspension tracée).
+- Limites : pas de connecteur distant réel (protocole corbeille non
+  prouvé), pas de CLI tant que le connecteur n'est pas qualifié, aucune
+  copie/quarantaine/rétention supplémentaire, aucune suppression réelle
+  autorisée dans cette tranche ; pas de commit/push.
+
+Prochaine action unique : qualification Desktop du jalon L8-02.
+
+## L8-02-FIX01 — Revue ciblée F1/F2/F3, aucun ajout hors lot (2026-12-22)
+
+Corrections bornées de la revue Desktop, dans `src/deletion_execution.py`
+et ses tests uniquement ; aucun ajout fonctionnel hors lot, pas de CLI,
+pas d'appel réseau ni de données réelles (fixtures seules).
+
+- F1 — `_trash_remote` : le contrat corbeille injecté expose désormais
+  `identity(amazon_id)` (identité distante fraîche normalisée
+  (md5 minuscule, taille) ou None). Vérification ID exact + MD5 +
+  taille juste avant chaque `move_to_trash` ; divergence, identité
+  inconnue ou erreur de lecture : zéro action (aucune corbeille, aucun
+  local), échec normalisé phase AMAZON. Preuve de sortie de galerie
+  conservée via `in_gallery` strictement False. `FakeTrash` et tests
+  actualisés (helper `make_trash`), nouveau test paramétré divergence /
+  erreur / identité absente.
+- F2 — `_remove_local` : plus aucun symlink suivi dans aucun composant,
+  au modèle `_open_source` de `browser_upload.py` (`_openat_chain` :
+  chaque composant parent ouvert par `dir_fd` avec
+  `O_DIRECTORY|O_NOFOLLOW`, fichier via `os.open` `dir_fd`
+  `O_NOFOLLOW`) ; hash MD5 et taille par descripteur (`_fd_digest`) ;
+  stat final non suivie et comparaison dev/inode/taille/mtime juste
+  avant l'unlink `dir_fd` ; absence vérifiée dans ce même parent ;
+  erreurs `OSError` et montage (`check_mount`) normalisées
+  `ConsoleFailure`, aucun chemin absolu dans le rapport. Tests ajoutés :
+  parent symlink vers cible synthétique même contenu (cible protégée),
+  fichier remplacé proche unlink (cible protégée, phase LOCAL).
+- F3 — Rejeu refusé pour un digest déjà FAILED (pas seulement
+  EXECUTING/DONE) ; `plan.get("entries")` sans KeyError (plan mal formé
+  ou entries absents : refus PLAN_STALE, testé) ; `HeritageStore`
+  ouvert `migrate=False` ; statut DONE enregistré par contenu dès que
+  toutes ses copies sont vérifiées (event `DELETION_COMPLETED` par
+  contenu), les suivants suspendus puis FAILED seulement ; résultat
+  partiel exact par copie (`amazon_trashed` incrémenté copie à copie,
+  phase explicite) ; tombstones et événements conservés. Test ajouté :
+  deux contenus premier DONE second FAILED puis rejeu FAILED refusé
+  avec zéro action.
+- Tests : 52 PASS (31 L8-01 + 21 L8-02) avec `timeout --kill-after=5s
+  45s .venv/bin/python -m pytest -q -p no:cacheprovider
+  tests/test_deletion_plan.py tests/test_deletion_execution.py`.
+  Aucun timeout, aucune erreur.
+- Limites inchangées : pas de connecteur distant réel, pas de CLI,
+  aucune suppression réelle autorisée dans cette tranche ; pas de
+  commit/push.
+
+Prochaine action unique : qualification Desktop du jalon L8-02-FIX01.
+
+Qualification Desktop L8-02-FIX01 : 835 tests moteur PASS en 9,71 s
+(52 nouveaux tests plan/exécution inclus), diff propre. Arbitrage utilisateur :
+corbeille native Amazon et suppression locale effective. Moteur testable
+avec adaptateur corbeille simulé ; pas de connecteur Amazon réel validé.
+Aucun effacement de photo utilisateur et aucune publication. La prochaine
+étape indispensable est la qualification de l'opération corbeille distante
+sur un témoin synthétique explicitement autorisé, puis vérification BOTH.
+Témoin candidat R01 : MD5 9e27f20b3e122d07cf47a70e7ad0169a, 36228 octets,
+content_id 75648 ; lecture seule des bases publiées : une copie locale et
+une Amazon, état KEEP. Confirmation spécifique et revalidation avant action.
+
+## L8-03 — Connecteur corbeille native BrowserTrashClient (2026-12-22)
+
+Preuve Desktop sur le seul temoin 75648 deja autorise : PATCH
+https://www.amazon.fr/drive/v1/trash, corps exact
+{recurse:"true",op:"add",conflictResolution:"RENAME",value:[ID],
+resourceVersion:"V2",ContentType:"JSON"}, HTTP 202 ; puis GET
+/nodes/{ID} avec meme id, MD5, taille, kind FILE, status TRASH.
+Tranche moteur hors ligne : adaptateur sur protocole observe,
+aucun test reel, aucune suppression, aucun reseau, aucun commit.
+
+- Nouveau module `src/amazon_sync/browser_trash.py` :
+  `BrowserTrashClient(BrowserDownloadClient)` sur la session
+  browser existante (headers, GET /nodes/{ID} reutilisees).
+  Reutilise `load_anchor`, `read_identity`, `fingerprint`.
+- `identity(amazon_id)` : controle compte/owner via ancre puis
+  GET du noeud ; tuple (md5 minuscule, taille) uniquement si id,
+  ownerId, kind FILE et status AVAILABLE exacts ; None si deja
+  TRASH ; erreur sur identite/kind/statut inattendu. L'ID
+  qualifie (id, owner, md5, taille) est memorise.
+- `move_to_trash(amazon_id)` : n'accepte que l'ID fraichement
+  qualifie (sinon erreur, zero PATCH) ; un seul PATCH fetch meme
+  origin, corps observe exact, headers session existants,
+  max_redirects=0 ; 202 accepte comme attente de preuve (200/204
+  si cohérent) ; 401/403, 404, 429/5xx, tout autre code : erreur
+  normalisee, jamais de retry POST/PATCH ; second PATCH refuse.
+- `in_gallery(amazon_id)` : GET /nodes/{ID} avec id/owner/md5/
+  taille identiques au qualifie ; False uniquement sur status
+  TRASH exact ; si AVAILABLE, lectures de confirmation bornees
+  (3 lectures) puis erreur ; statut inattendu, 404, auth, 429 :
+  erreur, local conserve. Le 202 seul ne donne jamais False.
+- Tests `tests/test_browser_trash.py` (28 mocks, aucun reseau) :
+  202 suivi TRASH => False ; 202 sans TRASH jamais False ;
+  identite/owner divergents => zero PATCH ; codes d'erreur =>
+  un seul appel, aucun retry ; payload a un seul ID exact ;
+  refus sans qualification fraiche.
+- Test cible : 49 PASS (28 L8-03 + 21 L8-02) avec
+  `timeout --kill-after=5s 45s .venv/bin/python -m pytest -q
+  -p no:cacheprovider tests/test_browser_trash.py
+  tests/test_deletion_execution.py`. Aucun timeout.
+- Limites : connecteur non encore qualifie en reel (aucune
+  session, aucun compte, aucune suppression) ; pas de CLI, pas
+  d'integration dans une console tant que Desktop n'a pas
+  qualify le jalon ; polling borne sans backoff exponentiel.
+
+Prochaine action unique : qualification Desktop du jalon L8-03.
+
+## L8-03-FIX01 — Corrections liees a la preuve réelle (2026-12-22)
+
+Deux corrections strictement liees a la capture Reelle Desktop,
+sans refactoring ni nouveau comportement.
+
+- PATCH : envoi `data=body` (objet JSON dict, ce que Playwright
+  propage avec content-type application/json, comme la capture
+  de l'interface) au lieu de `json.dumps` (chaine sans
+  content-type) ; headers session existants inchanges, aucun
+  header explicite ajoute. Tests adaptees : payload verifie
+  comme objet dict exact, un seul ID dans `value`.
+- Tentative consommee AVANT envoi : `patched` marque des la
+  validation de qualification, avant le fetch ; exception
+  transport, code non 2xx (429, auth, 404, autre) ou succes
+  consomment la meme qualification. Un second move_to_trash sur
+  la meme qualification refuse sans aucune requête. Tests :
+  exception Playwright -> TransientError puis refus sans
+  fetch additionnel ; 429 idem ; second PATCH apres 202 refuse
+  (deja couvre).
+- identity : type MIME image exige (le temoin 75648 etait
+  FILE image/jpeg) ; contentType absent ou non image/* :
+  ProtocolError, aucune qualification. MD5 : validation
+  existante conservée (hex minuscule 32 caractere), aucune
+  normalisation supplementaire introduite.
+- Tests : 52 PASS (31 L8-03 + 21 L8-02) avec
+  `timeout --kill-after=5s 45s .venv/bin/python -m pytest -q
+  -p no:cacheprovider tests/test_browser_trash.py
+  tests/test_deletion_execution.py`. Aucun timeout. Aucun acces
+  production, aucune connexion, aucune mutation reelle.
+- Limites inchangees : connecteur non qualifie en reel, pas de
+  CLI, pas d'integration console.
+
+Prochaine action unique : qualification Desktop du jalon
+L8-03-FIX01.
+
+## L8 — Recette réelle R01 témoin 75648 — 2026-12-22
+
+Autorisation explicite utilisateur : seul JPEG synthétique content_id 75648,
+MD5 `9e27f20b3e122d07cf47a70e7ad0169a`, 36228 octets, corbeille Amazon et
+suppression locale effective. Plan `0c85874771de045cb67ca098d1f6c9db5be9c8470a115b57a6274e95e80fb96d`
+qualifié : scan 13, publication 8, patrimoine refresh 10, exactement une
+copie de chaque côté, compte Amazon ancré, fichier local MD5/ taille vérifiés.
+
+- Protocole natif observé lors de requêtes mutantes interceptées et bloquées :
+  PATCH `/drive/v1/trash` avec value contenant uniquement l'identifiant du
+  témoin, op add, recurse true, resourceVersion V2, conflictResolution RENAME.
+- Une seule requête PATCH réelle, réponse 202 ; l'exécuteur a suspendu car
+  l'adaptateur de recette attendait 200/204. Aucun rejeu. Local conservé.
+- Vérification indépendante GET : même ID, MD5, taille, status TRASH.
+  Reprise manuelle ciblée de la phase locale déjà explicitement autorisée,
+  sous verrous et après revalidation du plan, identité, montage, état DELETE :
+  suppression locale effective et absence vérifiée. Aucune seconde mutation
+  distante. Patrimoine : demande DONE, desired_state DELETE, une demande pour
+  le digest, historique intention/échec/retiré Amazon/retiré local/terminé.
+  quick_check patrimoine et sauvegarde OK ; sauvegarde antérieure KEEP.
+- Connecteur L8-03 finalisé par Qwen4 : 202 accepté puis lecture TRASH exacte
+  obligatoire ; JSON natif, compte/identité, aucun retry même ambigu. Suite
+  moteur offline finale 866 PASS en 9,46 s. Le connecteur final n'a pas été
+  rejoué sur un autre témoin. Pas encore de CLI/console pour ce flux.
+- Verdict : résultat métier réel du témoin PASS, parcours initial de bout en
+  bout interrompu puis achevé avec reprise explicite. Inventaires publiés
+  non actualisés à cette étape. Aucune autre suppression autorisée ou exécutée.
+  Aucun commit/push. Prochaine action : validation du résultat réel puis
+  intégration du connecteur au parcours normal de la console.
+
+## L8-04-M01 — CLI DELETION_SYNC, preview/execute (2026-12-22)
+
+Recette temoin 75648 validée par l'utilisateur ; aucune nouvelle
+suppression réelle n'est autorisée ni exécutée dans cette tranche.
+Intégration CLI minimaliste, sans commit/push.
+
+- Nouveau `src/deletion_sync_console.py`, operation DELETION_SYNC,
+  contrat version 1, deux modes dans un seul script :
+  - `preview` : `{mode, content_ids}` (1..100 IDs, validation fine
+    par le moteur L8-01) ; renvoie le plan qualifie, canonique et
+    immuable (sans horloge murale) dans le rapport stdout.
+  - `execute` : `{mode, plan, plan_digest, scope, confirm}` ; plan
+    exactement le plan du preview, digest SHA-256 exact, scope
+    strictement BOTH, confirmation booléenne strictement vraie.
+    Toute confirmation absente ou non conforme : refus avant toute
+    action (DELETION_REQUEST_INVALID /
+    DELETION_CONFIRMATION_REQUIRED), aucune session ouverte.
+- Réutilisation existante sans modification des moteurs :
+  `deletion_plan.build_deletion_plan`, `deletion_execution
+  .execute_deletion` (revalidation fraîche sous verrous moteur,
+  sauvegarde patrimoine, pas de retry), `BrowserTrashClient`
+  (connecteur L8-03, `headless=False`, ancre de compte
+  `data/account-identity.json` exigée avant ouverture de session,
+  sinon ENGINE_PRECONDITION_FAILED). Conventions CLI lues sur
+  `download_sync_console.py` et `decide_arbitrations_console.py` :
+  stdin JSON strict borné 64 Kio, rapport stdout JSON unique typé
+  borné 64 Kio (le plan tenu en stdout dépasse la limite 4 Kio des
+  autres consoles), progression stderr JSONL `_Progress` bornée,
+  code retour 0 OK / 1 FAIL, arguments inattendus refusés.
+- Rapport typé : version, operation, status, mode, plan_id,
+  plan_digest, selected_count, trashed_count, removed_count,
+  failed_count, plan (preview seulement), results (execute
+  seulement), finished_at, error_code. Liste fermée d'erreurs :
+  ENGINE_BUSY, ENGINE_PRECONDITION_FAILED,
+  DELETION_REQUEST_INVALID,
+  DELETION_CONFIRMATION_REQUIRED, DELETION_PLAN_SELECTION_INVALID,
+  DELETION_PLAN_CONTENT_REFUSED, DELETION_PLAN_STALE,
+  DELETION_CONFIRMATION_INVALID, PLAN_SOURCE_INCONSISTENT,
+  DELETION_EXECUTION_FAILED, ENGINE_RESULT_UNKNOWN. Aucun chemin
+  absolu ni secret dans les rapports ; résultat partiel = FAIL.
+- `interface_contracts.json` : `DELETION_SYNC: 1` ajouté, aucune
+  autre version modifiée. Le test d'égalité stricte de
+  `tests/test_download_sync_console.py` (test_download_sync_013)
+  a été aligné d'une ligne sur ce mapping élargi.
+- Tests `tests/test_deletion_console.py` : 30 PASS
+  (`timeout --kill-after=5s 45s .venv/bin/python -m pytest -q -p
+  no:cacheprovider tests/test_deletion_console.py`), corbeille
+  fake injectée, fixtures synthétiques uniquement : preview ->
+  execute DONE, refus de confirmation (absente/fausse/non bool),
+  scope et digest inexacts, plan périmé (generation changee),
+  plan déjà consommé (refus sans rejeu), échec partiel Amazon
+  (FAIL, aucune suppression locale), ancre manquante, sélection et
+  requêtes invalides, absence de chemins absolus, ouverture
+  corbeille headless=False vérifiée. Suites voisines relancées :
+  120 PASS (download_sync_console, deletion_plan,
+  deletion_execution, browser_trash). `git diff --check` propre.
+- Limite observée : pour un plan déjà consommé, la session
+  corbeille est ouverte avant que le moteur ne refuse sous ses
+  verrous (le contrôle définitif reste còté moteur) ; aucune
+  mutation distante n'est produite.
+
+Prochaine action unique : Desktop relit, relance les tests ciblés
+et qualifie le jalon L8-04-M01 ; toute première utilisation sur
+données réelles reste soumise à autorisation explicite
+spécifique de l'utilisateur.
+
+Qualification Desktop L8-04-M01 : suite moteur offline 896 PASS en 10,02 s.
+CLI DELETION_SYNC:1 et intégration console qualifiées sur fixtures ; aucune
+nouvelle suppression réelle. En attente de validation humaine et publication.
+
+Décision utilisateur : publication GitHub et déploiement L8 autorisés.
+Activation de la capacité console autorisée ; toute nouvelle suppression réelle
+reste soumise à une autorisation explicite et spécifique.
