@@ -909,6 +909,10 @@ def _publish(data, local, remote, emit):
                 remote["absence"],
                 local["identities"],
                 remote["identities"],
+                observations={
+                    "LOCAL": local["finished_at"],
+                    "AMAZON": remote["published_at"],
+                },
             )
             after = store.stats()
             significant = _significance(store, snap, before, after)

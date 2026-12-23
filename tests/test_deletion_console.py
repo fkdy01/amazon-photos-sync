@@ -9,7 +9,9 @@ confirmation, plan perime et resultat partiel.
 import io
 import json
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,8 @@ SRC = str(Path(__file__).resolve().parents[1] / "src")
 sys.path.insert(0, SRC)
 
 import deletion_sync_console as dsc
+import refresh_heritage_console as heritage_console
+import refresh_local_inventory_console as local_console
 
 from amazon_sync.inventory_qualification import fingerprint
 from deletion_plan import build_deletion_plan
@@ -405,3 +409,218 @@ def test_interface_contracts_declares_deletion_sync():
         (root / "interface_contracts.json").read_text()
     )
     assert contracts["DELETION_SYNC"] == 1
+
+
+# ------------------------------------------------------------------
+# 7. L8-FIX02-M01/M02 : copie locale manquante et deux suppressions
+#    successives sans actualisation Amazon exhaustive.
+# ------------------------------------------------------------------
+
+def _noop_emit(phase, status, **counters):
+    pass
+
+
+def test_preview_copie_locale_manquante_disque_indisponible(
+    tmp_path, monkeypatch, capsys,
+):
+    """Copie locale inventoriee absente du disque sans scan
+    qualifiee : refus ferme LOCAL_DISK_UNAVAILABLE avant toute
+    mutation ; les autres copies ne sont jamais touchees."""
+    env = make_env(tmp_path, monkeypatch, files=COPIES)
+    trash = make_trash(env)
+    opened = install(monkeypatch, env, trash)
+    write_anchor(env)
+    (env["photos"] / "a.jpg").unlink()
+    code, report, _ = run(
+        monkeypatch,
+        preview_request([content_id(env, "a.jpg")]),
+        capsys,
+    )
+    assert code == 1
+    assert report["status"] == "FAIL"
+    assert report["error_code"] == "LOCAL_DISK_UNAVAILABLE"
+    assert report["plan"] is None
+    assert opened == []
+    assert trash.calls == []
+    # Aucune autre copie ni base n'est mutee par le refus.
+    assert os.path.lexists(env["photos"] / "a2.jpg")
+    assert os.path.lexists(env["photos"] / "b.jpg")
+
+
+def test_deux_suppressions_successives_chaine_reelle(
+    tmp_path, monkeypatch, capsys,
+):
+    """L8-FIX02-M02 (A01) : deux suppressions successives de deux
+    contenus distincts, chacun present localement ET sur Amazon ; les
+    deux mises en corbeille Amazon sont verifiees. Entre les
+    operations, la chaine reelle LOCAL_REFRESH puis HERITAGE_REFRESH
+    est executee sans aucune injection artificielle de preuve et sans
+    REMOTE_REFRESH intermediaire : dispositions qualifiees, intentions
+    DELETE et demandes DONE conservees, publication Amazon initiale
+    preservee, PLAN_SYNC ne propose aucune restauration, plans
+    obsoletes invalides."""
+    env = make_env(
+        tmp_path, monkeypatch,
+        files={**COPIES, "keep.jpg": b"photo keep"},
+        remote=("a.jpg", "b.jpg"),
+    )
+    trash = make_trash(env, identities={
+        "amazon-1": (
+            env["md5"]["a.jpg"].lower(), len(COPIES["a.jpg"]),
+        ),
+        "amazon-2": (
+            env["md5"]["b.jpg"].lower(), len(COPIES["b.jpg"]),
+        ),
+    })
+    install(monkeypatch, env, trash)
+    write_anchor(env)
+    # Identite persistante du support fiable : la qualification des
+    # disparites exige un UUID materiel reel, indisponible sur une
+    # fixture temporaires synthetique.
+    monkeypatch.setattr(
+        local_console, "volume_identity", lambda root: "uuid:test",
+    )
+    # Preuves initiales autorisees pour la construction des fixtures :
+    # scan local sans disparition (perimetre et support) puis preuve
+    # patrimoniale sur la generation courante.
+    local_console.refresh(env["data"], env["config"], _noop_emit)
+    insert_proof(env)
+    id_a = content_id(env, "a.jpg")
+    id_b = content_id(env, "b.jpg")
+    with closing(sqlite3.connect(env["amazon"])) as db:
+        publication_initiale = db.execute(
+            "SELECT publication_id, kind, previous_count, new_count "
+            "FROM publication_history").fetchall()
+    # Suppression 1 : a.jpg (copies locales a.jpg + a2.jpg, Amazon).
+    _, preview_a, _ = run(monkeypatch, preview_request([id_a]), capsys)
+    assert preview_a["status"] == "OK"
+    code, report_a, _ = run(
+        monkeypatch, execute_request(preview_a["plan"]), capsys,
+    )
+    assert code == 0
+    assert report_a["status"] == "OK"
+    assert report_a["removed_count"] == 2
+    assert trash.calls == ["amazon-1"]
+    # Chaine reelle de reconciliation, sans injection artificielle de
+    # preuve : scan local qualifie (preuves d'absence) puis
+    # actualisation patrimoniale ; aucune actualisation Amazon
+    # exhaustive entre les deux suppressions.
+    local_console.refresh(env["data"], env["config"], _noop_emit)
+    heritage_console.refresh(env["data"], env["config"], _noop_emit)
+    # Intentions DELETE, preuves d'absence et demandes DONE conserves
+    # par la chaine reelle ; localisation LOCALE transitionnee vers
+    # ABSENT sans falsification de fraicheur.
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        assert db.execute(
+            "SELECT desired_state FROM contents WHERE content_id = ?",
+            (id_a,),
+        ).fetchone()[0] == "DELETE"
+        assert db.execute(
+            "SELECT status FROM deletion_requests WHERE content_id = ?",
+            (id_a,),
+        ).fetchone()[0] == "DONE"
+        observes = {
+            row[0]
+            for row in db.execute(
+                "SELECT observed_state FROM locations"
+                " WHERE content_id = ? AND backend = 'LOCAL'",
+                (id_a,),
+            )
+        }
+        assert "ABSENT" in observes
+    with closing(sqlite3.connect(env["local"])) as db:
+        # Preuves de disparition qualifiee conservees.
+        assert db.execute(
+            "SELECT COUNT(*) FROM absence_history").fetchone()[0] == 2
+    # Plan obsolete invalide : le plan de la suppression 1, porte par
+    # les generations anterieures, est refuse sans rejouer.
+    code, report, _ = run(
+        monkeypatch, execute_request(preview_a["plan"]), capsys,
+    )
+    assert code == 1
+    assert report["error_code"] == "DELETION_PLAN_STALE"
+    assert trash.calls == ["amazon-1"]
+    # Suppression 2 : b.jpg, sans REMOTE_REFRESH intermediaire ; la
+    # deuxieme mise en corbeille Amazon est verifiee.
+    _, preview_b, _ = run(monkeypatch, preview_request([id_b]), capsys)
+    assert preview_b["status"] == "OK"
+    code, report_b, _ = run(
+        monkeypatch, execute_request(preview_b["plan"]), capsys,
+    )
+    assert code == 0
+    assert report_b["status"] == "OK"
+    assert report_b["removed_count"] == 1
+    assert not os.path.lexists(env["photos"] / "b.jpg")
+    assert trash.calls == ["amazon-1", "amazon-2"]
+    # Chaine reelle identique apres la suppression 2, toujours sans
+    # aucune actualisation Amazon exhaustive.
+    local_console.refresh(env["data"], env["config"], _noop_emit)
+    heritage_console.refresh(env["data"], env["config"], _noop_emit)
+    with closing(sqlite3.connect(env["local"])) as db:
+        # La disparition de b.jpg est qualifiee, non supposee.
+        assert db.execute(
+            "SELECT COUNT(*) FROM absence_history"
+            " WHERE path = ?",
+            (str(env["photos"] / "b.jpg"),),
+        ).fetchone()[0] == 1
+    # Conservation de la publication Amazon initiale : aucune
+    # republication ni retrait d'inventaire Amazon entre-temps.
+    with closing(sqlite3.connect(env["amazon"])) as db:
+        assert db.execute(
+            "SELECT publication_id, kind, previous_count, new_count "
+            "FROM publication_history").fetchall() == \
+            publication_initiale
+    # PLAN_SYNC ne propose aucune restauration des contenus supprimés :
+    # aucune action RESTORE, aucune ligne RESTORE/DOWNLOAD sur les
+    # identites supprimees.
+    import plan_sync_console as plan_console
+    rapport_plan = plan_console.plan_sync(
+        env["data"], env["config"], _noop_emit,
+    )
+    assert rapport_plan["status"] == "OK"
+    assert "RESTORE" not in rapport_plan["actions"]
+    csv_plan = (
+        env["data"] / "sync-plans" / rapport_plan["plan_id"] / "plan.csv"
+    ).read_text()
+    for identite in (env["md5"]["a.jpg"], env["md5"]["b.jpg"]):
+        for ligne in csv_plan.splitlines():
+            if identite.lower() in ligne.lower():
+                action = ligne.split(";", 1)[0]
+                assert action not in ("RESTORE", "DOWNLOAD")
+    # Re-preview apres la chaine reelle : aucune restauration
+    # proposee cote deletion. Les copies locales de b.jpg sont
+    # qualifiees supprimees (aucune copie locale), tandis que la
+    # copie Amazon reste enumeree : son absence n'ayant pas ete
+    # reverifiee a distance (aucun REMOTE_REFRESH intermediaire),
+    # une absence non verifiee n'est jamais assimilee a une
+    # suppression confirmee.
+    code, report, _ = run(
+        monkeypatch, preview_request([id_b]), capsys,
+    )
+    assert code == 0
+    assert report["status"] == "OK"
+    entree_b = [
+        entree for entree in report["plan"]["entries"]
+        if entree["content_id"] == id_b
+    ]
+    assert len(entree_b) == 1
+    assert entree_b[0]["local_copies"] == []
+    assert entree_b[0]["amazon_ids"] == ["amazon-2"]
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        assert db.execute(
+            "SELECT desired_state FROM contents WHERE content_id = ?",
+            (id_b,),
+        ).fetchone()[0] == "DELETE"
+        assert db.execute(
+            "SELECT status FROM deletion_requests WHERE content_id = ?",
+            (id_b,),
+        ).fetchone()[0] == "DONE"
+        observes_b = {
+            row[0]
+            for row in db.execute(
+                "SELECT observed_state FROM locations"
+                " WHERE content_id = ? AND backend = 'LOCAL'",
+                (id_b,),
+            )
+        }
+        assert "ABSENT" in observes_b

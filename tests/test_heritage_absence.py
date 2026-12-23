@@ -2537,3 +2537,255 @@ def test_333_uncertain_state_keeps_accept_gap_decision(
         row["observed_state"] == "PRESENT"
         for row in location_rows(env, env["md5"][KEEPER])
     )
+
+
+# ----------------------------------------------------------------------
+# F1 : etat effectif des copies apres suppression volontaire etablie.
+# ----------------------------------------------------------------------
+
+def establish_deletion_proof(
+    env, name, completed_at=None, requests=("DONE",),
+    events=(
+        "DELETION_INTENT_RECORDED",
+        "DELETION_AMAZON_TRASHED",
+        "DELETION_LOCAL_REMOVED",
+        "DELETION_COMPLETED",
+    ),
+):
+    """Simule la preuve de suppression bilaterale (deletion_execution).
+
+    Intention DELETE patrimoniale, demande de suppression a l'etat
+    demande et evenements de suppression, comme les produits par
+    l'execution reelle. requests/events partiellement ou
+    differs permettent de simuler une suppression incomplete.
+    """
+    md5 = env["md5"][name]
+    size = len(FILES[name])
+    completed_at = completed_at or iso_now()
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        row = db.execute(
+            "SELECT content_id FROM contents WHERE md5=? AND size=?",
+            (md5, size),
+        ).fetchone()
+        assert row is not None, name
+        content_id = row[0]
+        db.execute(
+            "UPDATE contents SET desired_state='DELETE'"
+            " WHERE content_id=?",
+            (content_id,),
+        )
+        db.executemany(
+            "INSERT INTO deletion_requests (content_id, status,"
+            " requested_at, requested_by, reason)"
+            " VALUES (?, ?, ?, 'DELETION_SYNC', '{}')",
+            [(content_id, status, completed_at)
+             for status in requests],
+        )
+        db.executemany(
+            "INSERT INTO events (content_id, event_type,"
+            " occurred_at, details_json)"
+            " VALUES (?, ?, ?, '{}')",
+            [(content_id, event_type, completed_at)
+             for event_type in events],
+        )
+        db.commit()
+    return content_id
+
+
+def test_334_established_deletion_prevents_false_arbitration(
+    tmp_path, monkeypatch, capsys
+):
+    # Disparition locale qualifiee avec preuve de suppression
+    # bilaterale posterieure a la publication Amazon : aucune
+    # disparition ordinaire ne doit etre soumise.
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    establish_deletion_proof(env, "c1.jpg")
+    publish_env(env, capsys)
+    stats = latest_stats(env)
+    assert stats["arbitrations"]["opened"] == 1
+    assert stats["arbitrations"]["obsolete"] == 0
+
+    rows = arbitration_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["situation"] == "BOTH_ABSENT"
+    assert rows[0]["status"] == "DECIDED"
+    assert rows[0]["decision"] == "ACCEPT_DISAPPEARANCE"
+    assert rows[0]["decided_by"] == heritage_absence.AUTO_DECIDED_BY
+    details = json.loads(rows[0]["details_json"])
+    assert details["automatic"] is True
+    assert details["rule"] == "SUPPRESSION_VOLONTAIRE_QUALIFIEE"
+
+    # Aucun arbitrage ordinaire n'a jamais ete ouvert ni decide.
+    assert events_of_type(env, "ARBITRATION_OPENED") == []
+    decided = events_of_type(env, "ARBITRATION_DECIDED")
+    assert len(decided) == 1
+    assert json.loads(decided[0]["details_json"])["situation"] == \
+        "BOTH_ABSENT"
+
+    # Inventaires et observations preserves : aucune falsification.
+    states = {
+        (row["backend"], row["observed_state"])
+        for row in location_rows(env, env["md5"]["c1.jpg"])
+    }
+    assert states == {("LOCAL", "ABSENT"), ("AMAZON", "PRESENT")}
+
+
+def test_335_established_deletion_regularizes_wrong_pending(
+    tmp_path, monkeypatch, capsys
+):
+    # Reproduit l'anomalie F1 : un arbitrage LOCAL_ABSENT PENDING
+    # a ete ouvert a tort avant la regularisation ; la preuve de
+    # suppression bilaterale le remplace sans effacer l'historique.
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    wrong = sole_arbitration(env)
+    assert wrong["situation"] == "LOCAL_ABSENT"
+    assert wrong["status"] == "PENDING"
+
+    establish_deletion_proof(env, "c1.jpg")
+    publish_env(env, capsys)
+    stats = latest_stats(env)
+    assert stats["arbitrations"] == {
+        "opened": 1, "reused": 0, "obsolete": 1,
+    }
+
+    rows = arbitration_rows(env)
+    assert len(rows) == 2
+    obsolete_row = next(
+        row for row in rows
+        if row["arbitration_id"] == wrong["arbitration_id"]
+    )
+    assert obsolete_row["status"] == "OBSOLETE"
+    regularized = next(
+        row for row in rows
+        if row["arbitration_id"] != wrong["arbitration_id"]
+    )
+    assert regularized["situation"] == "BOTH_ABSENT"
+    assert regularized["status"] == "DECIDED"
+    assert regularized["decision"] == "ACCEPT_DISAPPEARANCE"
+    assert regularized["decided_by"] == \
+        heritage_absence.AUTO_DECIDED_BY
+    details = json.loads(regularized["details_json"])
+    assert details["rule"] == "SUPPRESSION_VOLONTAIRE_QUALIFIEE"
+
+    # La preuve de suppression reste intacte dans l'historique.
+    assert len(events_of_type(env, "DELETION_COMPLETED")) == 1
+    assert len(events_of_type(env, "ARBITRATION_OBSOLETE")) == 1
+
+    # Les observations publiees ne sont pas falsifiees.
+    states = {
+        (row["backend"], row["observed_state"])
+        for row in location_rows(env, env["md5"]["c1.jpg"])
+    }
+    assert states == {("LOCAL", "ABSENT"), ("AMAZON", "PRESENT")}
+
+    # Une nouvelle actualisation ne fait que reutiliser la decision.
+    publish_env(env, capsys, outcome="NO_CHANGE")
+    stats = latest_stats(env)
+    assert stats["arbitrations"] == {
+        "opened": 0, "reused": 1, "obsolete": 0,
+    }
+
+
+def test_336_partial_or_failed_deletion_is_not_proof(
+    tmp_path, monkeypatch, capsys
+):
+    # Une intention DELETE seule et une suppression incomplete ou
+    # echouee ne sont jamais une preuve bilaterale : les arbitrages
+    # ordinaires legitimately ouverts restent en attente.
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", "c2.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg", "c2.jpg"))
+    # c1 : intention seule (demande en attente, aucun evenement de
+    # suppression executee).
+    establish_deletion_proof(
+        env, "c1.jpg",
+        requests=("PENDING_REVIEW",),
+        events=("DELETION_INTENT_RECORDED",),
+    )
+    # c2 : suppression partielle/echouee (Amazon mis en corbeille,
+    # demande FAILED, jamais de DELETION_COMPLETED).
+    establish_deletion_proof(
+        env, "c2.jpg",
+        requests=("FAILED",),
+        events=(
+            "DELETION_INTENT_RECORDED",
+            "DELETION_AMAZON_TRASHED",
+        ),
+    )
+    publish_env(env, capsys)
+    rows = arbitration_rows(env)
+    assert len(rows) == 2
+    assert all(
+        row["situation"] == "LOCAL_ABSENT"
+        and row["status"] == "PENDING"
+        and row["decision"] is None
+        for row in rows
+    )
+    assert latest_stats(env)["arbitrations"]["obsolete"] == 0
+
+
+def test_337_restore_refused_with_active_delete_intent(
+    tmp_path, monkeypatch, capsys
+):
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    publish_env(env, capsys)
+    arbitration = sole_arbitration(env)
+    assert arbitration["situation"] == "LOCAL_ABSENT"
+    assert arbitration["status"] == "PENDING"
+
+    # Intention DELETE active : la restauration est refusee.
+    with closing(sqlite3.connect(env["heritage"])) as db:
+        db.execute(
+            "UPDATE contents SET desired_state='DELETE'"
+            " WHERE content_id=?",
+            (arbitration["content_id"],),
+        )
+        db.commit()
+    with pytest.raises(ValueError, match="active DELETE intent"):
+        decide(env, arbitration["arbitration_id"], "RESTORE")
+    assert sole_arbitration(env)["status"] == "PENDING"
+
+    # Les autres decisions restent possibles malgre l'intention.
+    decide(env, arbitration["arbitration_id"], "ACCEPT_GAP")
+
+
+def test_338_later_qualified_observation_outranks_deletion_proof(
+    tmp_path, monkeypatch, capsys
+):
+    # Reapparition reellement observee apres la suppression : la
+    # publication qualifiee posterieure prime sur la preuve ; la
+    # copie Amazon observee presente reste soumise a un arbitrage
+    # ordinaire.
+    env = setup_full_env(
+        tmp_path, monkeypatch, capsys,
+        seed_files=("c1.jpg", KEEPER),
+    )
+    remove_local_content(env, ("c1.jpg",))
+    establish_deletion_proof(env, "c1.jpg")
+    # Nouvelle publication qualifiee posterieure a la suppression,
+    # la copie Amazon est reellement encore presente.
+    publish_remote(env)
+    publish_env(env, capsys)
+    stats = latest_stats(env)
+    assert stats["arbitrations"]["opened"] == 1
+
+    arbitration = sole_arbitration(env)
+    assert arbitration["situation"] == "LOCAL_ABSENT"
+    assert arbitration["status"] == "PENDING"
+    assert arbitration["decision"] is None
+    assert events_of_type(env, "ARBITRATION_OPENED") != []

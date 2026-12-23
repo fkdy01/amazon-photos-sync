@@ -984,3 +984,46 @@ nouvelle suppression réelle. En attente de validation humaine et publication.
 Décision utilisateur : publication GitHub et déploiement L8 autorisés.
 Activation de la capacité console autorisée ; toute nouvelle suppression réelle
 reste soumise à une autorisation explicite et spécifique.
+
+## F1 — Fiabilisation des données (2026-12-23)
+
+Phase de finalisation (stratégie F1→F4, voir `docs/PROGRESS.md` de la
+console) ;
+consolidé avec les corrections L8-FIX02 non commitées
+(`deletion_sync_console.py`, `tests/test_deletion_console.py`, conservées
+intégralement). Aucune suppression réelle, aucune mutation des bases
+opérationnelles, aucun commit.
+
+- État effectif des copies dérivé des preuves qualifiées de suppression
+  (événements `DELETION_COMPLETED`, demandes `DONE`, intentions `DELETE`) :
+  `_instant`, `suppressions_etablies` et `_effet_suppression` dans
+  `heritage_absence.py`. Une observation qualifiée antérieure à la
+  suppression devient absente ; une observation postérieure prime (la
+  réapparition reste détectable) ; une intention `DELETE` seule, une
+  suppression partielle ou un échec ne sont jamais des preuves. Les
+  inventaires publiés ne sont pas modifiés et leur fraîcheur n'est pas
+  falsifiée (état effectif dérivé).
+- Réconciliation (`_reconcile_arbitrations`) : preuve de suppression
+  appliquée aux observations qualifiées avec horodatage ; l'absence
+  bilatérale devient un arbitrage automatique
+  (`SUPPRESSION_VOLONTAIRE_QUALIFIEE`) ; les arbitrages `LOCAL_ABSENT`
+  ouverts à tort (contenus 75661/75662) se régularisent via les mécanismes
+  existants (OBSOLETE puis DECIDED automatique), historique conservé ;
+  arbitrages légitimes et protections sur inventaires incomplets préservés.
+- `decide_arbitration` : `RESTORE` refusé si une intention `DELETE` active
+  existe (aucune restauration incompatible).
+- `refresh_heritage_console.py` : horodatages des observations passés à
+  `process_absences` (`finished_at` local, `published_at` Amazon).
+- Tests : `tests/test_heritage_absence.py` (tests 334 à 338 : absence de
+  faux arbitrage, régularisation, protection intention seule/échec, refus
+  de restauration, réapparition) ; suite offline moteur complète
+  `903 passed`.
+- Recette réelle (2026-12-23) : `HERITAGE_REFRESH` réussi, publication
+  17 émise ; scan local 18 et publication Amazon 11 inchangés ; 75662
+  contenus patrimoniaux conservés ; 4 événements ajoutés ; aucun
+  arbitrage humain en attente ; photos volontairement supprimées
+  masquées par défaut. Qualification offline acceptée : `903 passed`.
+- Clôture : F1 clos côté moteur ; publication consolidée L8-FIX02 + F1
+  préparée (commandes consignées dans `/tmp/F1-rapport.md` §7) ;
+  `src/qualify_remote_search.py` (non suivi, hors périmètre) exclu de
+  toute publication. Rien n'est commité ni poussé à ce stade.

@@ -56,7 +56,7 @@ import hashlib
 import json
 import re
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .qualified_publisher import ABSENCE_REASON
 
@@ -577,6 +577,75 @@ def _situation(present, absent, uncertain):
     return None
 
 
+def _instant(value):
+    """Horodatage ISO 8601 compare en UTC ; None si illisible."""
+    if not isinstance(value, str):
+        return None
+    texte = value.strip()
+    if texte.endswith("Z"):
+        texte = texte[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(texte)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def suppressions_etablies(db):
+    """Suppressions bilaterales volontaires etablies par preuves.
+
+    Preuve qualifiee : une demande de suppression DONE associee a un
+    evenement DELETION_COMPLETED (les deux phases Amazon et locale
+    sont verifiees avant son enregistrement). Une intention DELETE
+    seule, une suppression partielle, suspendue ou echouee n'est
+    jamais une preuve bilaterale. Retourne
+    {content_id: horodatage de la completion la plus recente}.
+    """
+    tables = _table_names(db)
+    if not {"events", "deletion_requests"} <= tables:
+        return {}
+    rows = db.execute(
+        "SELECT e.content_id, MAX(e.occurred_at)"
+        " FROM events e WHERE e.event_type='DELETION_COMPLETED'"
+        " AND EXISTS (SELECT 1 FROM deletion_requests r"
+        " WHERE r.content_id=e.content_id AND r.status='DONE')"
+        " GROUP BY e.content_id"
+    ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+def _effet_suppression(present, absent, uncertain,
+                       completed_at, observations):
+    """Etat effectif des copies apres une suppression qualifiee.
+
+    La preuve DELETION_COMPLETED etablit la disparition reelle des
+    copies meme si la derniere observation qualifiee (inventaire
+    publie) est anterieure a la suppression : aucune falsification
+    des inventaires ni des observations historiques. Une observation
+    qualifiee posterieure a la suppression (reapparition reelle)
+    prime toujours : la cote concernée reste presente. Retourne
+    (present, absent, uncertain) ajustes, ou None si aucun ajustement
+    ne s'applique.
+    """
+    instant = _instant(completed_at)
+    if instant is None:
+        return None
+    effective = set()
+    for backend in ("LOCAL", "AMAZON"):
+        observed_at = _instant(observations.get(backend))
+        if observed_at is not None and observed_at <= instant:
+            effective.add(backend)
+    if not effective:
+        # Observations posterieures a la suppression : presence
+        # reelle (reapparition) — jamais effacee par la preuve.
+        return None
+    present_eff = present - effective
+    absent_eff = (absent | effective) - present_eff - uncertain
+    return present_eff, absent_eff, uncertain
+
+
 def _digest_json(payload):
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
@@ -604,6 +673,7 @@ def process_absences(
     remote_evidence,
     local_identities,
     remote_identities,
+    observations=None,
 ):
     """Traite les preuves dans la transaction ouverte du store.
 
@@ -618,6 +688,12 @@ def process_absences(
     enregistre durablement son identite, sans presence ni observation
     physique inventees. Retourne les compteurs, les localisations
     transisionnees et le detail des arbitrages.
+
+    observations mappe chaque backend ("LOCAL"/"AMAZON") a l'horodatage
+    ISO 8601 de sa derniere observation qualifiee publiee. Sert a
+    determiner l'etat effectif des copies apres une suppression
+    volontaire etablie ; une observation posterieure a la suppression
+    (reapparition reelle) prime toujours.
     """
     db = store.db
     ensure_schema(db)
@@ -770,6 +846,7 @@ def process_absences(
         local_evidence,
         remote_evidence,
         affected,
+        observations,
     )
     return {
         "outcomes": outcomes,
@@ -873,6 +950,7 @@ def _reconcile_arbitrations(
     local_evidence,
     remote_evidence,
     affected,
+    observations=None,
 ):
     """Ouvre, reuse ou obsolete les arbitrages des contenus concernes.
 
@@ -888,8 +966,16 @@ def _reconcile_arbitrations(
     seule incertitude (etat UNKNOWN) tant qu'aucun de ses cotes
     disparus enregistres n'est reapparu ; une reapparition
     confirmee l'obsolette toujours.
+
+    Une suppression volontaire etablie par preuves (demande DONE +
+    DELETION_COMPLETED) ajust l'etat effectif des copies : les cotes
+    dont la derniere observation qualifiee est anterieure a la
+    suppression deviennent absentes, sans falsification des
+    inventaires. Une observation posterieure (reapparition) prime.
     """
     db = store.db
+    observations = observations or {}
+    suppressions = suppressions_etablies(db)
     targets = set(affected)
     targets |= {
         row[0]
@@ -907,6 +993,16 @@ def _reconcile_arbitrations(
         present, absent, uncertain = _presence_state(
             db, content_id, set(grouped.get(content_id, {}))
         )
+        suppression_applied = False
+        completed_at = suppressions.get(content_id)
+        if completed_at is not None:
+            ajustee = _effet_suppression(
+                present, absent, uncertain,
+                completed_at, observations,
+            )
+            if ajustee is not None:
+                present, absent, uncertain = ajustee
+                suppression_applied = True
         situation = _situation(present, absent, uncertain)
         rows = db.execute(
             "SELECT arbitration_id, situation_key, status,"
@@ -1013,7 +1109,11 @@ def _reconcile_arbitrations(
                 now, now, AUTO_DECIDED_BY,
                 json.dumps({
                     "automatic": True,
-                    "rule": "BOTH_ABSENT_QUALIFIED",
+                    "rule": (
+                        "SUPPRESSION_VOLONTAIRE_QUALIFIEE"
+                        if suppression_applied
+                        else "BOTH_ABSENT_QUALIFIED"
+                    ),
                 }, sort_keys=True),
             ))
             store.record_event(
@@ -1120,6 +1220,19 @@ def decide_arbitration(
             raise ValueError("Arbitration not pending")
         if decision not in SITUATION_DECISIONS[row[1]]:
             raise ValueError("Decision incompatible with situation")
+        if decision == "RESTORE":
+            content = db.execute(
+                "SELECT desired_state FROM contents"
+                " WHERE content_id=?",
+                (row[0],),
+            ).fetchone()
+            if content is not None and content[0] == "DELETE":
+                # Une intention DELETE active exclut toute
+                # restauration : la decision serait incompatible avec
+                # la volonte de suppression etablie.
+                raise ValueError(
+                    "Restore refused: active DELETE intent"
+                )
 
         memorised = json.loads(row[2])
         evidence_sides = {
