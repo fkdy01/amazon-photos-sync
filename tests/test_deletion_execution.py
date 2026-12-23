@@ -161,6 +161,51 @@ def test_execution_done_all_copies_verified(tmp_path, monkeypatch):
     assert str(env["photos"]) not in rendered
 
 
+# F2 — progression par contenu : callback optionnel, best-effort.
+def test_sur_progres_appele_par_contenu_done(tmp_path, monkeypatch):
+    env = make_env(tmp_path, monkeypatch, files=COPIES)
+    selection = [
+        content_id(env, "a.jpg"), content_id(env, "b.jpg"),
+    ]
+    plan = dp.build_deletion_plan(env["data"], env["config"],
+                                  selection)
+    trash = make_trash(env)
+    observations = []
+    report = de.execute_deletion(
+        env["data"], env["config"], plan, True,
+        plan["plan_digest"], trash,
+        sur_progres=lambda results: observations.append(
+            sum(1 for result in results if result["status"] == "DONE")),
+    )
+    assert report["status"] == "DONE"
+    # Un appel par contenu passe a DONE, compteurs croissants.
+    assert observations == [1, 2]
+
+
+def test_sur_progres_exception_avalee_suppression_poursuivie(
+        tmp_path, monkeypatch):
+    env = make_env(tmp_path, monkeypatch, files=COPIES)
+    selection = [
+        content_id(env, "a.jpg"), content_id(env, "b.jpg"),
+    ]
+    plan = dp.build_deletion_plan(env["data"], env["config"],
+                                  selection)
+    trash = make_trash(env)
+
+    def _panne(results):
+        raise RuntimeError("observateur de progression HS")
+
+    report = de.execute_deletion(
+        env["data"], env["config"], plan, True,
+        plan["plan_digest"], trash,
+        sur_progres=_panne,
+    )
+    # La progression n'interrompt jamais la suppression qualifiee.
+    assert report["status"] == "DONE"
+    for name in ("a.jpg", "a2.jpg", "b.jpg"):
+        assert not os.path.lexists(env["photos"] / name)
+
+
 @pytest.mark.parametrize("confirmed,digest", [
     (False, None),
     ("oui", None),

@@ -426,9 +426,14 @@ def _remove_local(candidate, root, directories, entry):
 
 
 def execute_deletion(data, config_path, plan, confirmed,
-                     confirmed_digest, trash):
+                     confirmed_digest, trash, sur_progres=None):
     """Execution BOTH complete ; leve ConsoleFailure pour tout
-    refus precondition, rend un rapport DONE/FAILED sinon."""
+    refus precondition, rend un rapport DONE/FAILED sinon.
+
+    `sur_progres(results)` : callback optionnel de progression, appele
+    apres chaque contenu dont la demande passe a DONE, avec la liste
+    live des resultats. La progression est best-effort : une exception
+    du callback est avalee et n'interrompt jamais la suppression."""
     _require_confirmation(plan, confirmed, confirmed_digest)
     data = Path(data)
     with ExitStack() as stack:
@@ -519,6 +524,12 @@ def execute_deletion(data, config_path, plan, confirmed,
                         "DELETION_COMPLETED",
                         {"plan_digest": plan["plan_digest"]},
                     )
+                if sur_progres is not None:
+                    try:
+                        sur_progres(results)
+                    except Exception:
+                        # La progression n'est jamais bloquante.
+                        pass
             if failure is not None:
                 # Le reste est suspendu : plus aucune demande
                 # EXECUTING orpheline, chaque contenu suspendu

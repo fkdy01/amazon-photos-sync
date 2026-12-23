@@ -36,7 +36,8 @@ Contrat terminal (version 1) :
   le rapport. Code retour 0 pour OK, 1 pour FAIL ; un resultat
   partiellement reussi est un FAIL, jamais un succes.
 - stderr : progression JSONL boornee (<= 64 Kio), phases preview
-  et execution, etats started / ok / failed. Jamais de chemins
+  et execution, etats started / progress / ok / failed (la
+  progression par contenu est cadencee et best-effort). Jamais de chemins
   absolus, d'exceptions brutes ni de secrets.
 
 Execute : ancre de compte data/account-identity.json exigee avant
@@ -297,10 +298,29 @@ def _execute(data, config_path, request, progress):
         raise ConsoleFailure(
             PRECONDITION, "Identity anchor unavailable or invalid",
         ) from None
+    total = len(request["plan"]["entries"])
+
+    def _sur_progres(results):
+        # Progression par contenu : etat `progress` borne du contrat
+        # stderr (cadence existante), jamais une preuve terminale.
+        progress.emit(
+            "execution", "progress",
+            selected_count=total,
+            done_count=sum(
+                1 for result in results if result["status"] == "DONE"),
+            trashed_count=sum(
+                len(result["amazon_trashed"]) for result in results),
+            removed_count=sum(
+                len(result["local_removed"]) for result in results),
+            failed_count=sum(
+                1 for result in results if result["status"] != "DONE"),
+        )
+
     with _open_trash(anchor_path) as trash:
         engine = execute_deletion(
             data, config_path, request["plan"],
             request["confirm"], request["plan_digest"], trash,
+            sur_progres=_sur_progres,
         )
     results = engine["results"]
     done = engine["status"] == "DONE"
