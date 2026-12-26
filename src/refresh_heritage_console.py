@@ -353,7 +353,8 @@ def _qualify_remote(stack, data):
             "amazon_id", "filename", "md5", "size", "capture_date",
         ),
         "publication_history": (
-            "publication_id", "published_at", "new_count",
+            "publication_id", "kind", "published_at",
+            "previous_count", "new_count",
         ),
     }, SOURCE_INCONSISTENT)
     count = db.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
@@ -369,22 +370,47 @@ def _qualify_remote(stack, data):
         SOURCE_INCONSISTENT,
         "Invalid stored identity",
     )
-    publication = db.execute("""
-        SELECT publication_id, published_at, new_count
-        FROM publication_history ORDER BY publication_id DESC LIMIT 1
-    """).fetchone()
+    # B04 : l'ancre de qualification est la derniere collecte
+    # exhaustive FULL ; les publications subsequentes (par exemple
+    # les actualisations INCREMENTAL des televersements) doivent
+    # Continuer la chaine de comptage et aboutir au comptage
+    # courant, mais ne rafraichissent jamais la fraicheur globale
+    # de l'inventaire distant.
+    publications = db.execute("""
+        SELECT publication_id, kind, published_at,
+               previous_count, new_count
+        FROM publication_history ORDER BY publication_id
+    """).fetchall()
     require(
-        publication is not None,
+        publications,
         SOURCE_INCONSISTENT,
         "Published remote inventory required",
     )
+    anchor = None
+    for index, publication in enumerate(publications):
+        if publication[1] == "FULL":
+            anchor = index
     require(
-        publication[2] == count,
+        anchor is not None,
+        SOURCE_INCONSISTENT,
+        "Full remote collection required",
+    )
+    publication = publications[anchor]
+    attendu = publication[4]
+    for suivant in publications[anchor + 1:]:
+        require(
+            suivant[3] == attendu,
+            SOURCE_INCONSISTENT,
+            "Remote publication chain broken",
+        )
+        attendu = suivant[4]
+    require(
+        attendu == count,
         SOURCE_INCONSISTENT,
         "Remote publication count mismatch",
     )
     require(
-        fresh_timestamp(publication[1]),
+        fresh_timestamp(publication[2]),
         STALE,
         "Remote publication timestamp invalid or stale",
     )
@@ -404,7 +430,7 @@ def _qualify_remote(stack, data):
         ) from None
     return {
         "publication_id": publication[0],
-        "published_at": publication[1],
+        "published_at": publication[2],
         "count": count,
         "rows": rows,
         "pairs": pairs,

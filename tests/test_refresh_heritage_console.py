@@ -979,3 +979,84 @@ def test_235_unauthorized_modifications_detected(
     assert report["error_code"] == "HERITAGE_INCONSISTENT"
     assert report["published"] is False
     assert heritage_dump(env["heritage"]) == before
+
+
+def _add_incremental(env, previous_count, new_count,
+                     published_at=None):
+    with closing(sqlite3.connect(env["amazon"])) as db:
+        db.execute(
+            "INSERT INTO publication_history (kind, started_at, "
+            "finished_at, published_at, previous_count, new_count, "
+            "observed_count, report_json) "
+            "VALUES ('INCREMENTAL', ?, ?, ?, ?, ?, ?, '{}')",
+            (iso_now(), iso_now(), published_at or iso_now(),
+             previous_count, new_count, new_count),
+        )
+        db.commit()
+
+
+def _last_full_id(env):
+    with closing(sqlite3.connect(env["amazon"])) as db:
+        return db.execute(
+            "SELECT publication_id FROM publication_history"
+            " WHERE kind='FULL'"
+            " ORDER BY publication_id DESC LIMIT 1"
+        ).fetchone()[0]
+
+
+def test_b04_full_anchor_apres_incremental(tmp_path, monkeypatch,
+                                           capsys):
+    """B04 : l'ancre de qualification reste la derniere collecte
+    FULL ; l'actualisation INCREMENTAL subsequente doit Continuer
+    la chaine de comptage sans remplacer l'ancre."""
+    env = build_env(
+        tmp_path, monkeypatch, seed_files=("a.jpg", "b.jpg")
+    )
+    prepare(env, remote=("a.jpg",))
+    full_id = _last_full_id(env)
+    add_remote(env, "amazon-2", "b.jpg")
+    _add_incremental(env, 1, 2)
+
+    code, report, captured = run_console(capsys)
+    assert code == 0
+    assert report["status"] == "OK"
+    assert report["amazon_publication_id"] == full_id
+
+
+def test_b04_full_stale_incremental_frais(tmp_path, monkeypatch,
+                                          capsys):
+    """B04 : une actualisation INCREMENTAL fraiche ne rafraichit
+    jamais la fraicheur globale : FULL vieilli => STALE."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg",))
+    add_remote(env, "amazon-2", "a.jpg")
+    _add_incremental(env, 1, 2)
+    with closing(sqlite3.connect(env["amazon"])) as db:
+        db.execute(
+            "UPDATE publication_history SET published_at=?"
+            " WHERE kind='FULL'",
+            (stale_iso(),),
+        )
+        db.commit()
+
+    code, report, captured = run_console(capsys)
+    assert code == 1
+    assert report["status"] == "FAIL"
+    assert report["error_code"] == "HERITAGE_SOURCE_STALE"
+    assert report["published"] is False
+
+
+def test_b04_chaine_incremental_rompue(tmp_path, monkeypatch,
+                                       capsys):
+    """B04 : une publication INCREMENTAL qui ne Continue pas la
+    chaine de comptage rend la source incoherente."""
+    env = build_env(tmp_path, monkeypatch)
+    prepare(env, remote=("a.jpg",))
+    add_remote(env, "amazon-2", "a.jpg")
+    _add_incremental(env, 7, 2)
+
+    code, report, captured = run_console(capsys)
+    assert code == 1
+    assert report["status"] == "FAIL"
+    assert report["error_code"] == "HERITAGE_SOURCE_INCONSISTENT"
+    assert report["published"] is False

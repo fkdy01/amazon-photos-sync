@@ -1027,3 +1027,38 @@ opérationnelles, aucun commit.
   préparée (commandes consignées dans `/tmp/F1-rapport.md` §7) ;
   `src/qualify_remote_search.py` (non suivi, hors périmètre) exclu de
   toute publication. Rien n'est commité ni poussé à ce stade.
+
+## F3 — Corrections de la revue indépendante côté moteur (2026-12-23)
+
+Corrections B01/B04/B09 de la fiche « F3 — Corrections suite à la
+qualification indépendante » ; aucune réimplémentation, aucun transfert
+réel, aucune suppression, aucun commit/push.
+
+- B01 : `_publier_presences_verifiees()` (`upload_sync_console.py`)
+  publie désormais les métadonnées réelles du nœud distant vérifié via
+  `InventoryManager.normalize()` (contrôle identifiant, propriétaire,
+  MD5, taille et cohérence des métadonnées) ; la traçabilité
+  (`verified_by`, `cycle_id`) reste dans les structures prévues, jamais
+  dans le `raw_json` métier ; `inspect_snapshot()` passe ensuite.
+  Tests : qualification de référence véritable après publication
+  INCREMENTAL, puis publication FULL ultérieure traitant correctement
+  une éventuelle disparition du nouvel objet
+  (`tests/test_upload_sync_console_f3.py`).
+- B04 : ancrage de la dernière qualification exhaustive FULL sur
+  `_qualify_remote` ; une publication INCREMENTAL ne renouvelle jamais
+  la fraîcheur exhaustive ni celle de copies non vérifiées ; chronologie
+  F1 et conditions de preuve d'absence préservées ; contrôles de
+  propagation conservés (`tests/test_download_sync_console.py`,
+  `tests/test_refresh_heritage_console.py`).
+- B09 : contradiction D41=B corrigée dans
+  `docs/data-protection-policy.md` ; contrat `UPLOAD_SYNC` v2 documenté
+  dans `interface_contracts.json` et la documentation existante.
+- Tests d'intégration offline (`tests/test_f3_integration.py`) :
+  véritables orchestrateurs/qualifications sur bases synthétiques,
+  réseau Amazon simulé — premier cycle avec transfert, réconciliation,
+  deuxième cycle exhaustif, convergence sans transfert supplémentaire
+  ni erreur de qualification.
+- Preuve : suite offline moteur complète
+  `.venv/bin/python -m pytest tests/ -q` → `925 passed` (2026-12-23).
+- `src/qualify_remote_search.py` (non suivi, hors périmètre) exclu de
+  toute publication.

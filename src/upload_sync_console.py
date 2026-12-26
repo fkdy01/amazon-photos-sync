@@ -13,7 +13,9 @@ Contrat terminal (version 1) :
 - stdin : une demande JSON stricte et boornee (<= 64 Kio), champs
   exacts {plan_id, plan_digest, mode, confirmed_count,
   confirmed_bytes, confirm} plus, en mode "unit", l'objet
-  content {md5, size}. mode dans {"unit", "batch"} ; plan_id au
+  content {md5, size}, plus, en option, l'objet
+  inventaire_qualifie {publication_id, cycle_id} (F3). mode dans
+  {"unit", "batch"} ; plan_id au
   format d'identifiant de plan ; plan_digest SHA-256 64 caracteres
   hexadecimaux minuscules ; md5 32 caracteres hexadecimaux
   minuscules ; tailles et compteurs entiers ; confirm doit valoir
@@ -102,6 +104,20 @@ existants sont reutilises apres chaque televersement effectif.
 qualified_for_absence n'est jamais modifie ni utilise comme
 autorisation de suppression.
 
+Reutilisation F3 : si la demande porte inventaire_qualifie,
+l'inventaire Amazon complet qualifie publie par REMOTE_REFRESH
+(reference du cycle global) est reutilise a la place de la
+collecte temporaire ; aucun appel Amazon de collecte
+supplementaire dans le parcours nominal. Les presences Amazon
+effectivement verifiees apres televersement sont publiees en une
+actualisation INCREMENTAL de amazon.db (identite MD5 + taille,
+identifiant Amazon, trace durable et reference au cycle) ;
+aucune preuve d'absence n'est produite, la derniere collecte
+exhaustive FULL et sa fraicheur globale sont preservees, un run
+suspendu ne publie jamais et un upload incertain n'est jamais
+compte comme presence etablie. L'execution autonome historique
+sans ce champ est strictement inchangee.
+
 Collisions et journal : renommage distant deterministe
 (stem_md5.ext) en cas de collision, jamais d'ecrasement, nom
 effectivement utilise trace (colon additive remote_name de
@@ -140,6 +156,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import sqlite3
 import sys
@@ -167,6 +184,8 @@ from amazon_sync.exceptions import (
     ProtocolError,
     TransientError,
 )
+from amazon_sync.inventory_history import record_publication
+from amazon_sync.inventory_manager import InventoryManager
 from amazon_sync.inventory_qualification import (
     fingerprint, read_identity,
 )
@@ -265,6 +284,10 @@ LOG_NAME = "upload-sync.log"
 # upload_photos.py), conservee pour l'usage raisonnable du service.
 UPLOAD_PAUSE_SECONDS = 2
 
+# Identifiant de cycle global (F3) : reference durable de la
+# reutilisation de l'inventaire qualifie du cycle courant.
+CYCLE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
 
 def error_code(exc):
     if isinstance(exc, ConsoleFailure):
@@ -325,6 +348,8 @@ def _validate_request(request):
     allowed = set(REQUEST_FIELDS)
     if mode == "unit":
         allowed = allowed | {"content"}
+    if "inventaire_qualifie" in request:
+        allowed = allowed | {"inventaire_qualifie"}
     require(
         set(request) == allowed,
         REQUEST_INVALID,
@@ -379,6 +404,29 @@ def _validate_request(request):
             type(content["size"]) is int and content["size"] > 0,
             REQUEST_INVALID,
             "Request content size invalid",
+        )
+    if "inventaire_qualifie" in request:
+        # F3 : reference stricte de l'inventaire Amazon complet
+        # qualifie du cycle courant ; aucun autre contenu.
+        qualifie = request["inventaire_qualifie"]
+        require(
+            type(qualifie) is dict
+            and set(qualifie) == {"publication_id", "cycle_id"},
+            REQUEST_INVALID,
+            "Request qualified inventory invalid",
+        )
+        require(
+            type(qualifie["publication_id"]) is int
+            and qualifie["publication_id"] >= 1,
+            REQUEST_INVALID,
+            "Request qualified publication id invalid",
+        )
+        cycle_id = qualifie["cycle_id"]
+        require(
+            type(cycle_id) is str
+            and CYCLE_ID_RE.fullmatch(cycle_id) is not None,
+            REQUEST_INVALID,
+            "Request cycle id invalid",
         )
     return request
 
@@ -774,6 +822,144 @@ def _known_remote_ids(data):
         }
 
 
+def _maps_inventaire_qualifie(remote_qualifie):
+    """Maps de deduplication depuis l'inventaire Amazon complet
+    qualifie publie par REMOTE_REFRESH (F3) : meme structure que
+    la collecte temporaire, sans aucun appel Amazon."""
+    ids = set()
+    remote = {}
+    remote_names = set()
+    remote_by_id = {}
+    for md5, size, amazon_id, filename, _capture in (
+        remote_qualifie["rows"]
+    ):
+        ids.add(amazon_id)
+        remote[(md5, size)] = amazon_id
+        if filename:
+            remote_names.add(filename.casefold())
+        remote_by_id[amazon_id] = (md5, size)
+    return ids, remote, remote_names, remote_by_id
+
+
+def _publier_presences_verifiees(data, request, verifies, debut):
+    """F3 : publie les presences distantes verifiees apres
+    televersement en actualisation INCREMENTAL de amazon.db.
+
+    Aucune preuve d'absence n'est produite
+    (qualified_for_absence reste 0), la derniere collecte
+    exhaustive FULL et sa fraicheur globale sont preservees ;
+    chaque ligne est inseree avec les colonnes reelles du noeud
+    distant verifie (identifiant Amazon, nom, MD5, taille, type,
+    dates) et le JSON complet du noeud dans raw_json, de maniere
+    conforme au contrat d'inspection des snapshots. Les controles
+    par noeud (identifiant, proprietaire unique, identite MD5 +
+    taille + nom) suspendent la publication en cas d'incoherence,
+    comme le comptage. La trace de verification durable (operation,
+    cycle global, publication reutilisee) est conservee dans le
+    rapport de publication."""
+    qualifie = request["inventaire_qualifie"]
+    cycle_id = qualifie["cycle_id"]
+    owners = set()
+    lignes = []
+    for item in verifies:
+        node = item.get("item")
+        if not isinstance(node, dict):
+            raise _Suspend("publication")
+        require(
+            node.get("id") == item["amazon_id"],
+            SUSPENDED,
+            "Verified node identity inconsistent",
+        )
+        owner = node.get("ownerId")
+        require(
+            isinstance(owner, str) and bool(owner),
+            SUSPENDED,
+            "Verified node owner missing",
+        )
+        owners.add(owner)
+        try:
+            normalized = InventoryManager.normalize(node)
+        except ProtocolError as exc:
+            raise _Suspend("publication") from exc
+        require(
+            normalized[0] == item["amazon_id"]
+            and normalized[2] == item["md5"]
+            and normalized[3] == item["size"]
+            and (normalized[1] or "").casefold()
+            == item["filename"].casefold(),
+            SUSPENDED,
+            "Verified node metadata inconsistent",
+        )
+        lignes.append(normalized)
+    require(
+        len(owners) == 1, SUSPENDED,
+        "Verified nodes from multiple owners",
+    )
+    path = Path(data) / "amazon.db"
+    require(path.exists(), SUSPENDED, "Remote inventory unavailable")
+    db = sqlite3.connect(
+        path.as_uri() + "?mode=rw", uri=True, isolation_level=None,
+    )
+    try:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        avant = db.execute(
+            "SELECT COUNT(*) FROM assets"
+        ).fetchone()[0]
+        db.executemany("""
+            INSERT INTO assets (
+                amazon_id, filename, md5, size, mime_type,
+                created_date, modified_date, capture_date,
+                raw_json, indexed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(amazon_id) DO UPDATE SET
+                filename = excluded.filename,
+                md5 = excluded.md5,
+                size = excluded.size,
+                mime_type = excluded.mime_type,
+                created_date = excluded.created_date,
+                modified_date = excluded.modified_date,
+                capture_date = excluded.capture_date,
+                raw_json = excluded.raw_json,
+                indexed_at = excluded.indexed_at
+        """, [
+            tuple(normalized) for normalized in lignes
+        ])
+        apres = db.execute(
+            "SELECT COUNT(*) FROM assets"
+        ).fetchone()[0]
+        require(
+            apres == avant + len(verifies),
+            SUSPENDED,
+            "Publication count inconsistent",
+        )
+        record_publication(
+            db,
+            kind="INCREMENTAL",
+            started_at=debut,
+            finished_at=_now(),
+            previous_count=avant,
+            new_count=apres,
+            observed_count=len(verifies),
+            report={
+                "source": OPERATION,
+                "cycle_id": cycle_id,
+                "reused_publication_id": qualifie["publication_id"],
+                "verified_count": len(verifies),
+                "published": True,
+            },
+        )
+        db.execute("COMMIT")
+    except BaseException:
+        try:
+            db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        db.close()
+
+
 def local_file_matches(path, md5, size):
     """Vereifie que le fichier local correspond a la qualification.
     F02 : seuls les fichiers regulates sont acceptes ; les liens
@@ -817,9 +1003,13 @@ def _suspension_detail(exc):
 
 
 def _execute(data, config_path, scope, plan_id, plan_digest_value,
-             request, selected, observations, progress):
+             request, selected, observations, progress,
+             remote_qualifie=None):
     """Phase de televersement ; retourne (rapport, suspendu)."""
     photos = scope["photos"]
+    reuse_actif = remote_qualifie is not None
+    verifies = []
+    debut = _now()
 
     _check_storage(config_path, scope)
 
@@ -900,38 +1090,47 @@ def _execute(data, config_path, scope, plan_id, plan_digest_value,
                         raise _Suspend("identity")
                     client.owner = identity[1]
 
-                    # Une seule collecte distante par execution
-                    # normale ; temporaire et supprimee. La
-                    # progression de la collecte distante (F04)
-                    # reste distincte de celle des televersements.
-                    def remote_inventory_progress(processed, total):
-                        progress.report(
-                            processed=processed,
-                            total=total,
-                            phase="remote_inventory",
+                    if reuse_actif:
+                        # F3 : l'inventaire Amazon complet
+                        # qualifie publie par REMOTE_REFRESH est
+                        # reutilise ; aucune collecte Amazon
+                        # supplementaire dans le parcours nominal.
+                        ids, remote, remote_names, remote_by_id = (
+                            _maps_inventaire_qualifie(remote_qualifie)
                         )
-
-                    try:
-                        with tempfile.TemporaryDirectory(
-                            prefix="upload-sync-", dir=data
-                        ) as staging:
-                            ids, remote, remote_names, remote_by_id = (
-                                upload_flow.collect_remote(
-                                    client, identity,
-                                    Path(staging) / "remote.db",
-                                    on_progress=(
-                                        remote_inventory_progress
-                                    ),
-                                )
+                    else:
+                        # Une seule collecte distante par execution
+                        # normale ; temporaire et supprimee. La
+                        # progression de la collecte distante (F04)
+                        # reste distincte de celle des televersements.
+                        def remote_inventory_progress(processed, total):
+                            progress.report(
+                                processed=processed,
+                                total=total,
+                                phase="remote_inventory",
                             )
-                    except (
-                        AuthenticationError, TransientError,
-                        ProtocolError,
-                    ) as exc:
-                        raise _Suspend(
-                            "remote_inventory",
-                            _suspension_detail(exc),
-                        ) from exc
+
+                        try:
+                            with tempfile.TemporaryDirectory(
+                                prefix="upload-sync-", dir=data
+                            ) as staging:
+                                ids, remote, remote_names, remote_by_id = (
+                                    upload_flow.collect_remote(
+                                        client, identity,
+                                        Path(staging) / "remote.db",
+                                        on_progress=(
+                                            remote_inventory_progress
+                                        ),
+                                    )
+                                )
+                        except (
+                            AuthenticationError, TransientError,
+                            ProtocolError,
+                        ) as exc:
+                            raise _Suspend(
+                                "remote_inventory",
+                                _suspension_detail(exc),
+                            ) from exc
 
                     try:
                         known_ids = _known_remote_ids(data)
@@ -1218,6 +1417,20 @@ def _execute(data, config_path, scope, plan_id, plan_digest_value,
                                         raise _Suspend(
                                             "remote_divergence"
                                         ) from exc
+                                if newly and reuse_actif:
+                                    # F3 : presence distante
+                                    # effectivement verifiee
+                                    # apres televersement ; trace
+                                    # durable pour la publication
+                                    # INCREMENTAL du cycle ; le noeud
+                                    # complet est publie tel que lu.
+                                    verifies.append({
+                                        "amazon_id": aid,
+                                        "md5": md5,
+                                        "size": size,
+                                        "filename": remote_name,
+                                        "item": item,
+                                    })
                             if outcome in (
                                 "uploaded", "already_present",
                             ):
@@ -1261,6 +1474,38 @@ def _execute(data, config_path, scope, plan_id, plan_digest_value,
             # operations deja realises.
             if reason is None:
                 reason = _suspension_reason(exc)
+
+    if reuse_actif and verifies and reason is None:
+        # F3 : publication INCREMENTAL des presences distantes
+        # verifiees ; jamais depuis un run suspendu, jamais de
+        # preuve d'absence, jamais d'upload incertain compte.
+        try:
+            _publier_presences_verifiees(
+                data, request, verifies, debut
+            )
+        except Exception:
+            try:
+                _append_log(data, [{
+                    "at": _now(),
+                    "event": "incremental_publication",
+                    "status": "failed",
+                    "verified_count": len(verifies),
+                }])
+            except OSError:
+                pass
+            if reason is None:
+                reason = "incremental_publication"
+        else:
+            try:
+                _append_log(data, [{
+                    "at": _now(),
+                    "event": "incremental_publication",
+                    "status": "ok",
+                    "verified_count": len(verifies),
+                }])
+            except OSError:
+                if reason is None:
+                    reason = "storage"
 
     unprocessed = len(pending) - completed
     complete = (
@@ -1327,107 +1572,129 @@ def upload_sync(data, config_path, request, progress):
         for name in ENGINE_LOCKS:
             stack.enter_context(execution_lock(data / name))
 
-        progress.emit("qualification", "started")
-        pointer = _qualify_pointer(data)
-        require(
-            pointer["plan_id"] == request["plan_id"]
-            and pointer["plan_digest"] == request["plan_digest"],
-            PLAN_REFUSED,
-            "Plan no longer current",
-        )
-        manifest, uploads = _qualify_manifest(data, pointer)
-        local = _qualify_local(stack, data, config_path)
-        remote = _qualify_remote(stack, data)
-        _check_generation_qualifications(stack, data)
-        heritage = _qualify_plan_heritage(
-            stack, data, local, remote
-        )
-        require(
-            manifest["local_scan_id"] == local["scan_id"]
-            and manifest["amazon_publication_id"]
-            == remote["publication_id"]
-            and manifest["heritage_refresh_id"]
-            == heritage["refresh_id"],
-            PLAN_REFUSED,
-            "Plan generation mismatch",
-        )
-        observations = _load_observations(stack, data, config_path)
-        current_fingerprint = business_fingerprint(
-            observations["protected"],
-            observations["locations"],
-            _journal_uploads(observations["main_uploads"]),
-            _journal_uploads(observations["pilot_uploads"]),
-            heritage=observations["heritage"],
-            scope=observations["scope"],
-            arbitrations=observations["arbitration_entries"],
-        )
-        require(
-            current_fingerprint == manifest["business_fingerprint"],
-            PLAN_REFUSED,
-            "Business fingerprint mismatch",
-        )
-        # Recalcul deterministe du resultat metier a partir des
-        # sources qualifiees : un plan publie mais altere, meme
-        # auto-coherent, est refuse, sans publication.
-        expected = build_plan(
-            observations["local"],
-            observations["remote"],
-            observations["history"],
-            observations["local_other"],
-            observations["remote_other"],
-            main_uploads=observations["main_uploads"],
-            pilot_uploads=observations["pilot_uploads"],
-            is_photo=observations["is_photo"],
-            qualified_journals=True,
-            arbitrations=observations["arbitrations"],
-        )
-        expected_digest = plan_digest(
-            render_csv(expected["entries"]).encode("utf-8")
-        )
-        require(
-            expected_digest == manifest["plan_digest"],
-            PLAN_REFUSED,
-            "Plan content inconsistent with qualified sources",
-        )
-        require(
-            dict(expected["counts"]) == manifest["actions"]
-            and dict(expected["volumes"]) == manifest["volumes_octets"],
-            PLAN_REFUSED,
-            "Plan counters inconsistent with qualified sources",
-        )
-        require(
-            manifest["local_finished_at"] == local["finished_at"]
-            and manifest["amazon_published_at"]
-            == remote["published_at"]
-            and manifest["heritage_finished_at"]
-            == heritage["finished_at"],
-            PLAN_REFUSED,
-            "Plan source references inconsistent",
-        )
-        require(
-            manifest["plan_id"].rsplit("-", 1)[-1]
-            == expected_digest[:16],
-            PLAN_REFUSED,
-            "Plan identifier inconsistent with digest",
-        )
-        selected = _select(uploads, request)
-        scope = _load_scope(config_path)
-        # Le perimetre reellement utilise doit correspondre au
-        # perimetre qualifie, avant toute ouverture de session.
-        _check_scope(scope, observations)
-        # L'empreinte metier n'est jamais recalculee pendant
-        # l'execution : les ecritures du lot en cours n'invalident
-        # pas le lot verrouille ; un plan anterieur reste
-        # non reutilisable a la demande suivante.
-        progress.emit(
-            "qualification", "ok", selected_count=len(selected)
-        )
+        # Instantanes qualifiees des sources : fermees avant la
+        # phase de transfert, sous les memes verrous moteur, pour
+        # que la publication INCREMENTAL F3 des presences verifiees
+        # puisse committer dans la meme section verrouillee ;
+        # l'exclusivite des verrous est inchangee.
+        with ExitStack() as sources:
+            progress.emit("qualification", "started")
+            pointer = _qualify_pointer(data)
+            require(
+                pointer["plan_id"] == request["plan_id"]
+                and pointer["plan_digest"] == request["plan_digest"],
+                PLAN_REFUSED,
+                "Plan no longer current",
+            )
+            manifest, uploads = _qualify_manifest(data, pointer)
+            local = _qualify_local(sources, data, config_path)
+            remote = _qualify_remote(sources, data)
+            qualifie = request.get("inventaire_qualifie")
+            if qualifie is not None:
+                # F3 : la reutilisation porte sur l'inventaire
+                # qualifie du cycle courant ; une publication
+                # divergente est un refus, jamais une reconstruction.
+                require(
+                    qualifie["publication_id"]
+                    == remote["publication_id"],
+                    PLAN_REFUSED,
+                    "Qualified inventory no longer current",
+                )
+            _check_generation_qualifications(sources, data)
+            heritage = _qualify_plan_heritage(
+                sources, data, local, remote
+            )
+            require(
+                manifest["local_scan_id"] == local["scan_id"]
+                and manifest["amazon_publication_id"]
+                == remote["publication_id"]
+                and manifest["heritage_refresh_id"]
+                == heritage["refresh_id"],
+                PLAN_REFUSED,
+                "Plan generation mismatch",
+            )
+            observations = _load_observations(
+                sources, data, config_path
+            )
+            current_fingerprint = business_fingerprint(
+                observations["protected"],
+                observations["locations"],
+                _journal_uploads(observations["main_uploads"]),
+                _journal_uploads(observations["pilot_uploads"]),
+                heritage=observations["heritage"],
+                scope=observations["scope"],
+                arbitrations=observations["arbitration_entries"],
+            )
+            require(
+                current_fingerprint
+                == manifest["business_fingerprint"],
+                PLAN_REFUSED,
+                "Business fingerprint mismatch",
+            )
+            # Recalcul deterministe du resultat metier a partir des
+            # sources qualifiees : un plan publie mais altere, meme
+            # auto-coherent, est refuse, sans publication.
+            expected = build_plan(
+                observations["local"],
+                observations["remote"],
+                observations["history"],
+                observations["local_other"],
+                observations["remote_other"],
+                main_uploads=observations["main_uploads"],
+                pilot_uploads=observations["pilot_uploads"],
+                is_photo=observations["is_photo"],
+                qualified_journals=True,
+                arbitrations=observations["arbitrations"],
+            )
+            expected_digest = plan_digest(
+                render_csv(expected["entries"]).encode("utf-8")
+            )
+            require(
+                expected_digest == manifest["plan_digest"],
+                PLAN_REFUSED,
+                "Plan content inconsistent with qualified sources",
+            )
+            require(
+                dict(expected["counts"]) == manifest["actions"]
+                and dict(expected["volumes"])
+                == manifest["volumes_octets"],
+                PLAN_REFUSED,
+                "Plan counters inconsistent with qualified sources",
+            )
+            require(
+                manifest["local_finished_at"] == local["finished_at"]
+                and manifest["amazon_published_at"]
+                == remote["published_at"]
+                and manifest["heritage_finished_at"]
+                == heritage["finished_at"],
+                PLAN_REFUSED,
+                "Plan source references inconsistent",
+            )
+            require(
+                manifest["plan_id"].rsplit("-", 1)[-1]
+                == expected_digest[:16],
+                PLAN_REFUSED,
+                "Plan identifier inconsistent with digest",
+            )
+            selected = _select(uploads, request)
+            scope = _load_scope(config_path)
+            # Le perimetre reellement utilise doit correspondre au
+            # perimetre qualifie, avant toute ouverture de session.
+            _check_scope(scope, observations)
+            # L'empreinte metier n'est jamais recalculee pendant
+            # l'execution : les ecritures du lot en cours n'invalident
+            # pas le lot verrouille ; un plan anterieur reste
+            # non reutilisable a la demande suivante.
+            progress.emit(
+                "qualification", "ok", selected_count=len(selected)
+            )
 
         progress.emit("upload", "started")
         report, suspended = _execute(
             data, config_path, scope, manifest["plan_id"],
             manifest["plan_digest"], request, selected,
             observations, progress,
+            remote_qualifie=remote if qualifie is not None else None,
         )
         # L'evenement terminal de la phase upload porte les
         # compteurs finaux du rapport, meme apres suspension.
